@@ -4,6 +4,12 @@ Notable changes to Jiumi, newest first. The English in-app update notes come fro
 Chinese in-app notes are supplied when preparing the release.
 Versions follow [Semantic Versioning](https://semver.org).
 
+## [0.9.2] - 2026-12-13
+
+- If Android blocks disabling or uninstalling an app, you can try suspending it or restrict its network access, background activity, or notifications. Restrictions added by Jiumi can be undone.
+- Permission switches respond faster. The result of changing a background activity restriction appears directly below its switch.
+- The timeline no longer shows the process-start filter or entries. Existing records and exports are unchanged.
+
 ## [0.9.1] - 2026-12-11
 
 - Unified counting across charts, categories, and behavior totals to avoid counting system and monitor records twice. System records are prorated to the selected time range.
