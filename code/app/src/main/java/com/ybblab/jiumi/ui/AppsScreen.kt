@@ -456,6 +456,7 @@ internal fun CardSlice(first: Boolean, last: Boolean, content: @Composable () ->
 fun actionLabel(action: ManageAction): Int = when (action) {
     ManageAction.DISABLE -> R.string.manage_action_disable
     ManageAction.ENABLE -> R.string.manage_action_enable
+    ManageAction.SUSPEND -> R.string.manage_action_suspend
     ManageAction.UNSUSPEND -> R.string.manage_action_unsuspend
     ManageAction.UNINSTALL -> R.string.manage_action_uninstall
     ManageAction.REMOVE -> R.string.manage_action_remove

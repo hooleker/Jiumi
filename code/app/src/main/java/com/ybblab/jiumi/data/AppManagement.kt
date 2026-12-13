@@ -15,7 +15,7 @@ import org.json.JSONObject
 
 /** What the user may do to an app; [id] is what the monitor and the action log call it. */
 enum class ManageAction(val id: String) {
-    DISABLE("disable"), ENABLE("enable"), UNSUSPEND("unsuspend"), UNINSTALL("uninstall"), REMOVE("remove"), RESTORE("restore"),
+    DISABLE("disable"), ENABLE("enable"), SUSPEND("suspend"), UNSUSPEND("unsuspend"), UNINSTALL("uninstall"), REMOVE("remove"), RESTORE("restore"),
     /** Installs a deleted app again from its backup. */
     REINSTALL("reinstall");
 
@@ -58,7 +58,8 @@ data class PackageFacts(
     val factoryPreload: Boolean = false,
     /** A shell suspension can still be lifted after upgrading from an older monitor. */
     val suspendedByShell: Boolean = false,
-    val installedAt: Long? = null
+    val installedAt: Long? = null,
+    val updatedSystemApp: Boolean = false
 )
 
 /**
@@ -186,6 +187,10 @@ object Management {
     fun isDisabled(setting: Int?) = setting == PackageManager.COMPONENT_ENABLED_STATE_DISABLED_USER ||
         setting == PackageManager.COMPONENT_ENABLED_STATE_DISABLED
 
+    /** A separate confirmation, subject to the same protections as disabling the app. */
+    fun maySuspend(f: PackageFacts?, actions: List<ManageAction>) =
+        f?.installed == true && !f.disabled && !f.suspendedByShell && ManageAction.DISABLE in actions
+
     /** Undoing an action never needs a guard: it puts the phone back as it was. */
     fun isUndo(action: ManageAction) = when (action) {
         ManageAction.ENABLE, ManageAction.UNSUSPEND, ManageAction.RESTORE, ManageAction.REINSTALL -> true
@@ -214,7 +219,8 @@ data class ShellPackage(val pkg: String, val uid: Int, val system: Boolean, val 
                         val persistent: Boolean = false,
                         val sharedUser: String? = null,
                         val codePath: String? = null,
-                        val installedAt: Long? = null) {
+                        val installedAt: Long? = null,
+                        val updatedSystemApp: Boolean = false) {
     companion object {
         fun parse(array: org.json.JSONArray): List<ShellPackage> =
             (0 until array.length()).mapNotNull { i ->
@@ -225,7 +231,8 @@ data class ShellPackage(val pkg: String, val uid: Int, val system: Boolean, val 
                     o.getBoolean("installed"), o.stringOrNull("installer"),
                     if (o.has("launcher")) o.optBoolean("launcher") else null, o.optBoolean("factory"), o.optBoolean("suspended"),
                     if (o.has("hasCode")) o.optBoolean("hasCode") else null, o.optBoolean("persistent"),
-                    o.stringOrNull("sharedUser"), o.stringOrNull("codePath"), o.optLong("installedAt").takeIf { it > 0 })
+                    o.stringOrNull("sharedUser"), o.stringOrNull("codePath"), o.optLong("installedAt").takeIf { it > 0 },
+                    o.optBoolean("updatedSystemApp"))
             }
     }
 }
@@ -322,7 +329,7 @@ class PackageFactsSource(private val context: Context) {
         installed = s.installed, disabled = Management.isDisabled(s.enabledSetting),
         hasCode = s.hasCode, launchable = s.launcher ?: !s.system,
         roles = roles[s.pkg].orEmpty(), installer = s.installer, factoryPreload = s.factory && !s.system,
-        suspendedByShell = s.suspended, installedAt = s.installedAt
+        suspendedByShell = s.suspended, installedAt = s.installedAt, updatedSystemApp = s.updatedSystemApp
     )
 
     private fun facts(pkg: String, roles: Map<String, Set<String>>): PackageFacts? {
@@ -341,7 +348,8 @@ class PackageFactsSource(private val context: Context) {
         return PackageFacts(
             pkg = pkg,
             uid = app.uid,
-            preinstalled = app.flags and (ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0,
+            preinstalled = system,
+            updatedSystemApp = app.flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP != 0,
             persistent = app.flags and ApplicationInfo.FLAG_PERSISTENT != 0,
             sharedUser = info.sharedUserId,
             installed = app.flags and ApplicationInfo.FLAG_INSTALLED != 0,

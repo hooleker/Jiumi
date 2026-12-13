@@ -74,6 +74,15 @@ class JiumiApp : Application(), AdbPairingHost {
             addAction(Intent.ACTION_PACKAGE_CHANGED)
             addDataScheme("package")
         }, ContextCompat.RECEIVER_NOT_EXPORTED)
+        // Suspension broadcasts carry a package list, without the package: URI required above.
+        ContextCompat.registerReceiver(this, object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                controller.invalidateAppInventory()
+            }
+        }, IntentFilter().apply {
+            addAction(Intent.ACTION_PACKAGES_SUSPENDED)
+            addAction(Intent.ACTION_PACKAGES_UNSUSPENDED)
+        }, ContextCompat.RECEIVER_NOT_EXPORTED)
         watchWifi()
         domains.resume()
     }

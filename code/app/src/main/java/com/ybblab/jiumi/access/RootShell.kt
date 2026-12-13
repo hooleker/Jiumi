@@ -43,7 +43,7 @@ class RootShell(context: Context) {
      * Runs [command] as root (uid 0) and returns its output, or null when root could not be had.
      * Leaves the readiness [state] alone: it describes starting the monitor.
      */
-    @Synchronized fun asRoot(command: String, timeoutMs: Long): String? {
+    @Synchronized internal fun asRoot(command: String, timeoutMs: Long): RootCommandResult? {
         val script = "[ \"\$(/system/bin/id -u)\" = 0 ] || exit 97\nprintf '%s\\n' $ROOT_GRANTED\n$command"
         val process = try {
             ProcessBuilder("su", "-c", script).redirectErrorStream(true).start()
@@ -57,7 +57,7 @@ class RootShell(context: Context) {
             if (!process.waitFor(timeoutMs, TimeUnit.MILLISECONDS)) return null
             val text = output.get(2, TimeUnit.SECONDS)
             // Only what follows our marker is the command's; the manager may print before it.
-            if (ROOT_GRANTED !in text) null else text.substringAfter(ROOT_GRANTED).trim()
+            if (ROOT_GRANTED !in text) null else RootCommandResult(process.exitValue(), text.substringAfter(ROOT_GRANTED).trim())
         } catch (error: Exception) {
             if (error is InterruptedException) Thread.currentThread().interrupt()
             Log.w(TAG, "Root command failed", error)

@@ -248,8 +248,8 @@ class MainActivity : AppCompatActivity() {
                         AppDetailScreen(controller, labels, key, appPages.getOrPut(pageKey(stack.size)) { AppDetailSnapshot() },
                             onBack = pop, onOpenLog = openLog,
                             onOpenAppManagement = { push("settings:${SettingsSection.MANAGEMENT.name}") },
-                            onOpenAccess = { kind -> openAccess(key, kind) },
-                            onOpenBackground = { push("background:${key.uid}|${key.pkg.orEmpty()}") },
+                            onOpenAccess = openAccess,
+                            onOpenBackground = { live -> push("background:${live.uid}|${live.pkg.orEmpty()}") },
                             onOpenProfile = { push("profile:${key.uid}|${key.pkg.orEmpty()}") },
                             onOpenExport = { push("export:${key.uid}|${key.pkg.orEmpty()}") })
                     }

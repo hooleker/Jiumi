@@ -344,30 +344,101 @@ internal class ProbeService(
         }
     }
 
-    override fun managePackage(action: String, packageName: String): String {
+    private val packageApks = PackageApks(context)
+
+    private inline fun <T> readApks(pkg: String, uid: Int, read: (Int) -> T): T {
+        enforceOwner()
+        val user = Binder.getCallingUid() / PER_USER_RANGE
+        require(PACKAGE_NAME.matches(pkg) && pkg != packageName && uid >= 0 && uid / PER_USER_RANGE == user)
+        val token = Binder.clearCallingIdentity()
+        return try {
+            read(user)
+        } finally {
+            Binder.restoreCallingIdentity(token)
+        }
+    }
+
+    override fun packageApks(packageName: String, uid: Int): String =
+        readApks(packageName, uid) { packageApks.describe(packageName, uid, it) }
+
+    override fun openPackageApk(packageName: String, uid: Int, index: Int, token: String): android.os.ParcelFileDescriptor =
+        readApks(packageName, uid) { packageApks.open(packageName, uid, it, index, token) }
+
+    override fun managePackage(action: String, packageName: String, backedUpVersion: Long, keepData: Boolean, resetUpdates: Boolean): String {
         enforceOwner()
         // The app decides what may be changed; the monitor only refuses what is never a target.
         require(PACKAGE_NAME.matches(packageName)) { "not a package name" }
         require(packageName != this.packageName) { "the monitor does not change its own app" }
         val user = Binder.getCallingUid() / PER_USER_RANGE
         val target = listOf("--user", "$user", packageName)
-        return when (action) {
+        require(!resetUpdates || (action == "remove" && !keepData))
+        val started = System.currentTimeMillis()
+        val response = when (action) {
             "disable" -> changeEnabled(listOf("pm", "disable-user") + target, user, packageName,
                 PackageManager.COMPONENT_ENABLED_STATE_DISABLED_USER)
             "enable" -> changeEnabled(listOf("pm", "enable") + target, user, packageName,
                 PackageManager.COMPONENT_ENABLED_STATE_ENABLED)
+            "suspend" -> {
+                val before = runCatching { readPackageDump(packageName, user)?.userStates?.get(packageName) }.getOrNull()
+                if (before == null || !before.installed || before.suspended != false) return manageResult(false, "")
+                changePackageState(listOf("pm", "suspend") + target, user, packageName) {
+                    it.installed && it.suspended == true && it.suspendedByShell
+                }
+            }
             "unsuspend" -> changePackageState(listOf("pm", "unsuspend") + target, user, packageName) {
                 it.installed && it.suspended == false
             }
-            "remove" -> changePackageState(listOf("pm", "uninstall", "-k") + target, user, packageName, checkRunning = true) {
-                !it.installed
+            "remove" -> {
+                val identity = Binder.clearCallingIdentity()
+                try {
+                    removePreinstalled(packageName, user, keepData, resetUpdates)
+                } finally {
+                    Binder.restoreCallingIdentity(identity)
+                }
             }
             "restore" -> changePackageState(listOf("cmd", "package", "install-existing") + target, user, packageName) { it.installed }
             // For this user only: the same app in a work profile or a second-space user stays.
-            "uninstall" -> runPm(listOf("pm", "uninstall") + target).let { (ok, output) -> manageResult(ok, output) }
-            "reinstall" -> reinstall(user, packageName).let { (ok, output) -> manageResult(ok, output) }
+            "uninstall" -> {
+                require(backedUpVersion >= 0)
+                val (ok, output) = runPm(listOf("pm", "uninstall", "--versionCode", "$backedUpVersion") + target)
+                val failure = PackageChangeFailure.uninstall(ok, output, installedForUser(packageName, user))
+                manageResult(failure == null, output, failure)
+            }
+            "reinstall" -> {
+                val (ok, output) = reinstall(user, packageName)
+                if (ok && installedForUser(packageName, user) != true) {
+                    manageResult(false, output, PackageChangeFailure.UNVERIFIED)
+                } else manageResult(ok, output)
+            }
             else -> throw IllegalArgumentException("unknown action $action")
         }
+        if (action != "remove" && action != "disable") return response
+        val result = JSONObject(response)
+        val failure = result.optString("failure")
+        if (failure !in setOf(PackageChangeFailure.NOT_APPLIED.name, PackageChangeFailure.RESET_ONLY.name,
+                PackageChangeFailure.POLICY_BLOCKED.name, PackageChangeFailure.PERMISSION_DENIED.name)) return response
+        val evidence = PackageProtection.query(packageName, action == "disable", started) ?: return response
+        if (failure != PackageChangeFailure.RESET_ONLY.name) result.put("failure", PackageChangeFailure.VENDOR_BLOCKED.name)
+        return result.put("output", evidence).toString()
+    }
+
+    private fun removePreinstalled(pkg: String, user: Int, keepData: Boolean, resetUpdates: Boolean): String {
+        fun installed() = runCatching { readPackageDump(pkg, user)?.userStates?.get(pkg)?.installed }.getOrNull()
+        // The command path is safe only before the first installer request, never after a lost reply.
+        val installer = try { SystemInstaller(pkg, user) } catch (e: ReflectiveOperationException) {
+            if (resetUpdates) return manageResult(false, e.toString(), PackageChangeFailure.UNVERIFIED)
+            val command = listOf("pm", "uninstall") + (if (keepData) listOf("-k") else emptyList()) +
+                listOf("--user", "$user", pkg)
+            val (ok, output) = runPm(command)
+            val failure = PackageChangeFailure.uninstall(ok, output, installed())
+            return manageResult(failure == null, output, failure,
+                running = if (failure == null) packageProcessRunning(pkg, user) else null, path = "pm")
+        }
+        val result = runCatching {
+            removeSystemApp(keepData, resetUpdates, installer::target, ::installed, installer::uninstall)
+        }.getOrElse { RemovalResult(PackageChangeFailure.UNVERIFIED, it.toString()) }
+        return manageResult(result.failure == null, result.detail, result.failure,
+            running = if (result.failure == null) packageProcessRunning(pkg, user) else null, path = "installer")
     }
 
     private fun manageResult(
@@ -381,13 +452,15 @@ internal class ProbeService(
 
     private fun changeEnabled(command: List<String>, user: Int, pkg: String, target: Int): String {
         val token = Binder.clearCallingIdentity()
-        val result = try {
+        val change = try {
             changeEnabledSetting(target, { readEnabled(pkg, user) }, { runEnabledCommand(command) }) {
                 PackageEnabledBinder.write(pkg, user, target)
             }
         } finally {
             Binder.restoreCallingIdentity(token)
         }
+        val result = if (target == PackageManager.COMPONENT_ENABLED_STATE_DISABLED_USER)
+            change.confirmDisabled(pkg) { packageList("-d", "--user", "$user", pkg) } else change
         if (result.failure != null || result.path == "pm,binder") ProbeMain.log("Package enable state $target: ${result.attempts}")
         val running = if (result.failure == null && target == PackageManager.COMPONENT_ENABLED_STATE_DISABLED_USER)
             packageProcessRunning(pkg, user) else null
@@ -417,7 +490,7 @@ internal class ProbeService(
         val result = runCatching { Shell.run(command, timeoutMs = 60_000) }
         val output = result.getOrNull()?.output?.trim() ?: result.exceptionOrNull()?.message.orEmpty()
         val ok = result.getOrNull()?.let {
-            it.exitCode == 0 && !it.output.contains("Failure") && !it.output.contains("Error") && !it.output.contains("Exception") &&
+            it.exitCode == 0 && !it.truncated && !it.output.contains("Failure") && !it.output.contains("Error") && !it.output.contains("Exception") &&
                 PackageChangeFailure.fromCommandOutput(output) == null
         } == true
         return ok to output
@@ -437,12 +510,15 @@ internal class ProbeService(
         return manageResult(true, output, running = running)
     }
 
+    private fun installedForUser(pkg: String, user: Int): Boolean? =
+        packageList("--user", "$user")?.let { PackageInventory.installed(it, pkg) }
+
     override fun packageState(packageName: String, checkRunning: Boolean): String {
         enforceOwner()
         require(PACKAGE_NAME.matches(packageName)) { "not a package name" }
         val user = Binder.getCallingUid() / PER_USER_RANGE
         val state = runCatching { readPackageDump(packageName, user)?.userStates?.get(packageName) }.getOrNull()
-            ?: return "{}"
+            ?: return JSONObject().put("installed", installedForUser(packageName, user)).toString()
         return JSONObject().put("installed", state.installed).put("enabled", state.enabled)
             .put("suspended", state.suspended == true).apply {
                 if (checkRunning) packageProcessRunning(packageName, user)?.let { put("running", it) }
@@ -535,13 +611,14 @@ internal class ProbeService(
             val written = runCatching {
                 Shell.run(listOf("pm", "install-write", "-S", "${apk.length()}", session, apk.name, "-"), timeoutMs = 120_000, stdinFile = apk)
             }.getOrNull()
-            if (written == null || !written.output.contains("Success")) {
+            if (written == null || written.exitCode != 0 || !written.output.contains("Success")) {
                 runCatching { Shell.run(listOf("pm", "install-abandon", session)) }
                 return false to (written?.output ?: "write failed")
             }
         }
         val committed = runCatching { Shell.run(listOf("pm", "install-commit", session), timeoutMs = 120_000) }.getOrNull()
-        return (committed?.output?.contains("Success") == true) to committed?.output.orEmpty()
+        return (committed != null && committed.exitCode == 0 && !committed.truncated &&
+            committed.output.lineSequence().any { it.trim() == "Success" }) to committed?.output.orEmpty()
     }
 
     private fun enforceOwner() {

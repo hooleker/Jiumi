@@ -4,11 +4,13 @@
 package com.ybblab.jiumi.data
 
 import android.content.Context
-import android.content.pm.ApplicationInfo
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.os.ParcelFileDescriptor
+import com.ybblab.jiumi.probe.IProbeService
 import org.json.JSONObject
 import java.io.File
+import java.io.InputStream
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 
@@ -19,10 +21,12 @@ import java.nio.file.StandardCopyOption
  * Backups sit in this app's external files, backups/<package>/, where the monitor (as the shell)
  * can read them to install; nothing else can. Each holds the APKs, meta.json and icon.png.
  */
-class AppBackups(context: Context) {
-    data class Backup(val pkg: String, val label: String, val uid: Int, val t: Long, val bytes: Long, val dir: File)
+class AppBackups internal constructor(private val root: File?) {
+    constructor(context: Context) : this(context.getExternalFilesDir(null)?.let { File(it, "backups") })
 
-    private val root: File? = context.getExternalFilesDir(null)?.let { File(it, "backups") }
+    /** [versionCode] pins an uninstall to the APKs just copied. It is needed only during this operation. */
+    data class Backup(val pkg: String, val label: String, val uid: Int, val t: Long, val bytes: Long, val dir: File,
+                      val versionCode: Long? = null)
 
     @Synchronized
     fun list(): List<Backup> {
@@ -42,14 +46,17 @@ class AppBackups(context: Context) {
 
     fun icon(pkg: String): Bitmap? = get(pkg)?.let { b -> File(b.dir, ICON).takeIf { it.isFile }?.let { BitmapFactory.decodeFile(it.path) } }
 
-    /** Copies [app]'s APKs before replacing any existing recovery copy. */
+    /** Use the monitor's view for the whole set, including splits Android may hide from this app. */
+    fun create(service: IProbeService, pkg: String, uid: Int, label: String, icon: Bitmap?): Backup? =
+        create(pkg, uid, label, icon, { service.packageApks(pkg, uid) }) { index, token ->
+            ParcelFileDescriptor.AutoCloseInputStream(service.openPackageApk(pkg, uid, index, token))
+        }
+
     @Synchronized
-    fun create(app: ApplicationInfo, label: String, icon: Bitmap?): Backup? {
+    internal fun create(pkg: String, uid: Int, label: String, icon: Bitmap?, describe: () -> String,
+                        open: (Int, String) -> InputStream): Backup? {
         val base = root ?: return null
-        val pkg = app.packageName
         if (!Management.isPackageName(pkg)) return null
-        val source = app.sourceDir ?: return null
-        val sources = listOf(source) + app.splitSourceDirs.orEmpty()
         val dir = File(base, pkg)
         val staged = File(base, ".new-$pkg")
         val previous = File(base, "$PREVIOUS$pkg")
@@ -58,18 +65,28 @@ class AppBackups(context: Context) {
         staged.deleteRecursively()
         if (!staged.mkdirs()) return null
         return try {
-            sources.forEachIndexed { index, path ->
-                val name = if (index == 0) "base.apk" else File(path).name
-                val apk = File(path)
-                if (apk.length() <= 0L) return null
-                apk.copyTo(File(staged, name))
+            val manifest = JSONObject(describe())
+            if (manifest.getString("pkg") != pkg || manifest.getInt("uid") != uid) return null
+            val token = manifest.getString("token")
+            val version = manifest.getLong("versionCode")
+            val sizes = manifest.getJSONArray("sizes")
+            if (token.isBlank() || version < 0 || sizes.length() == 0) return null
+            val files = List(sizes.length()) { index -> File(staged, if (index == 0) "base.apk" else "split_$index.apk") }
+            files.forEachIndexed { index, apk ->
+                val expected = sizes.getLong(index)
+                if (expected <= 0) return null
+                val copied = apk.outputStream().use { out -> open(index, token).use { it.copyTo(out, 128 * 1024) } }
+                if (copied != expected) return null
             }
             icon?.let { b -> runCatching { File(staged, ICON).outputStream().use { b.compress(Bitmap.CompressFormat.PNG, 100, it) } } }
-            File(staged, META).writeText(JSONObject().put("label", label).put("uid", app.uid).put("t", System.currentTimeMillis()).toString())
+            File(staged, META).writeText(JSONObject().put("label", label).put("uid", uid).put("t", System.currentTimeMillis()).toString())
+            if (JSONObject(describe()).getString("token") != token) return null
+            if (files.indices.any { !files[it].isFile || files[it].length() != sizes.getLong(it) }) return null
             if (dir.exists() && !move(dir, previous)) return null
             if (!move(staged, dir)) return null
-            read(dir)
-        } catch (_: java.io.IOException) {
+            read(dir)?.copy(versionCode = version)
+        } catch (_: Exception) {
+            // Includes binder death and refusal if the installation changed before opening a split.
             null
         } finally {
             staged.deleteRecursively()

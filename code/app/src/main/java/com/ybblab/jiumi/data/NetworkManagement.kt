@@ -90,10 +90,16 @@ internal class NetworkManagement(
     }
 
     /** Only verified changes to the per-app switch update the restriction list. */
-    suspend fun change(key: AppKey, blocked: Boolean, expert: Boolean): JSONObject? = transaction {
+    suspend fun change(key: AppKey, blocked: Boolean, expert: Boolean, restriction: String? = null): JSONObject? = transaction {
         val service = connectedProbe() ?: return@transaction JSONObject().put("lock", "monitor")
-        val result = call(service, key, if (blocked) "networkDeny" else "networkAllow", expert = expert)
-            ?: return@transaction null
+        val result = if (restriction == null) {
+            call(service, key, if (blocked) "networkDeny" else "networkAllow", expert = expert)
+        } else {
+            val action = if (blocked) "restrict" else "undoRestriction"
+            runCatching { JSONObject(service.appAccess(key.pkg ?: return@transaction null,
+                key.uid, action, restriction, false)) }.getOrNull()
+        } ?: return@transaction null
+        if (restriction != null && !result.optBoolean("verified")) return@transaction result
         val app = verifiedApp(key, blocked, result, expert)
         if (app != null && !save(policy.value.withRestriction(app, blocked))) result.put("policySaveFailed", true)
         result

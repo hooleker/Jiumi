@@ -3,6 +3,7 @@
 
 package com.ybblab.jiumi.probe
 
+import android.os.Build
 import android.os.IBinder
 import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Method
@@ -43,13 +44,21 @@ private fun enabledFailure(command: PackageCommand, state: Int?, target: Int): P
     else -> PackageChangeFailure.NOT_APPLIED
 }
 
+/** A package name filter also matches longer names. Only the exact active user entry counts. */
+internal fun EnabledChange.confirmDisabled(pkg: String, disabledPackages: () -> String?): EnabledChange {
+    if (failure != null) return this
+    val listed = disabledPackages()?.lineSequence()?.any { it.trim() == "package:$pkg" } == true
+    return if (listed) this else copy(failure = PackageChangeFailure.UNVERIFIED,
+        attempts = "$attempts disabledList=UNVERIFIED")
+}
+
 /** Uses the framework proxy for this OS version. The caller already runs as Android shell. */
 internal object PackageEnabledBinder {
-    private class Service(val remote: Any, val type: Class<*>) {
+    class Service(val remote: Any, val type: Class<*>) {
         fun method(name: String, vararg parameters: Class<*>): Method = type.getMethod(name, *parameters)
     }
 
-    private fun connect(): Service {
+    fun connect(): Service {
         val serviceManager = Class.forName("android.os.ServiceManager")
         val binder = serviceManager.getMethod("getService", String::class.java).invoke(null, "package") as IBinder
         check(binder.isBinderAlive) { "Package service is unavailable" }
@@ -72,17 +81,29 @@ internal object PackageEnabledBinder {
             .invoke(service.remote, pkg, user) as Int else null
     }.getOrNull()
 
+    private class Request(val service: Service, val method: Method, val args: Array<Any>)
+
     fun write(pkg: String, user: Int, target: Int): PackageCommand {
         val number = Int::class.javaPrimitiveType!!
         val name = String::class.java
-        val (service, method) = try {
+        val request = try {
             val service = connect()
-            service to service.method("setApplicationEnabledSetting", name, number, number, number, name)
+            // pm already called setApplicationEnabledSetting. On Android 13+ send one package
+            // through the list API instead. The String constructor targets the entire application.
+            if (Build.VERSION.SDK_INT >= 33) {
+                val type = Class.forName("android.content.pm.PackageManager\$ComponentEnabledSetting")
+                val setting = type.getConstructor(name, number, number).newInstance(pkg, target, 0)
+                val method = service.method("setComponentEnabledSettings", List::class.java, number, name)
+                Request(service, method, arrayOf(listOf(setting), user, "com.android.shell"))
+            } else {
+                val method = service.method("setApplicationEnabledSetting", name, number, number, number, name)
+                Request(service, method, arrayOf(pkg, target, 0, user, "com.android.shell"))
+            }
         } catch (error: Exception) {
             return commandFailure(error, PackageCommandOutcome.UNAVAILABLE)
         }
         return try {
-            method.invoke(service.remote, pkg, target, 0, user, "com.android.shell")
+            request.method.invoke(request.service.remote, *request.args)
             PackageCommand(PackageCommandOutcome.FINISHED, "Package manager returned")
         } catch (error: InvocationTargetException) {
             commandFailure(error.targetException, PackageCommandOutcome.UNKNOWN)

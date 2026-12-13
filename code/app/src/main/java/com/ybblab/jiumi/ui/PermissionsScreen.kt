@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
@@ -50,14 +51,15 @@ import com.ybblab.jiumi.data.CapabilityKind
 import com.ybblab.jiumi.data.CapabilitySection
 import com.ybblab.jiumi.ui.icons.JiumiIcons
 import com.ybblab.jiumi.ui.theme.StatusWarning
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /** The kept snapshot, read again whenever a page using it opens or the monitor starts or stops. */
 @Composable
-private fun rememberAccess(controller: MonitorController): AccessSnapshot? {
-    val monitor by controller.state.collectAsStateWithLifecycle()
+private fun rememberAccess(controller: MonitorController, status: Pair<Boolean, Boolean>): AccessSnapshot? {
     val snapshot by controller.accessSnapshot.collectAsStateWithLifecycle()
-    LaunchedEffect(monitor.running) { controller.refreshAccess() }
+    LaunchedEffect(status) { controller.refreshAccess(force = false) }
     return snapshot
 }
 
@@ -74,11 +76,16 @@ internal fun PermissionsScreen(
 ) {
     val list = androidx.compose.foundation.lazy.rememberLazyListState()
     val scrolled by remember { androidx.compose.runtime.derivedStateOf { list.canScrollBackward } }
-    val monitor by controller.state.collectAsStateWithLifecycle()
+    val status = accessStatus(controller)
     val network by controller.networkManagement.state.collectAsStateWithLifecycle()
-    val snapshot = rememberAccess(controller)
+    val snapshot = rememberAccess(controller, status)
     // Counted once per snapshot, not on every frame.
-    val counts = remember(snapshot) { snapshot?.let { s -> Capabilities.all.associate { it.id to s.holders(it)?.count { h -> h.holding } } } }
+    val counts by produceState<Map<String, Int?>?>(null, snapshot) {
+        val current = snapshot ?: return@produceState
+        value = withContext(Dispatchers.Default) {
+            Capabilities.all.associate { it.id to current.holders(it)?.count { h -> h.holding } }
+        }
+    }
     HidingTopBar(stringResource(R.string.tab_permissions), scrolled, pinned = true) { top ->
         LazyColumn(
             state = list,
@@ -105,7 +112,7 @@ internal fun PermissionsScreen(
                 item(key = "section-${section.name}") {
                     GroupTitle(stringResource(sectionTitle(section)))
                     CapabilityCard(Capabilities.all.filter { it.section == section }, counts, onOpenCapability)
-                    sectionFooter(section, monitor.running)?.let { GroupFooter(stringResource(it)) }
+                    sectionFooter(section, status.first)?.let { GroupFooter(stringResource(it)) }
                 }
             }
         }
@@ -178,8 +185,8 @@ internal fun CapabilityScreen(controller: MonitorController, labels: AppLabels, 
     }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val monitor by controller.state.collectAsStateWithLifecycle()
-    val snapshot = rememberAccess(controller)
+    val status = accessStatus(controller)
+    val snapshot = rememberAccess(controller, status)
     // Apps being changed, with the state asked for; their rows show it until the system answers.
     var pending by remember { mutableStateOf(mapOf<String, Boolean>()) }
     var failed by remember { mutableStateOf(setOf<String>()) }
@@ -188,15 +195,19 @@ internal fun CapabilityScreen(controller: MonitorController, labels: AppLabels, 
     val permissionLabels = rememberPermissionLabels(requested)
     val holders = remember(snapshot, def) { snapshot?.holders(def) }
     // Where each app goes, decided the first time it is seen on this page and kept, so a switch moves nothing.
-    val placed = remember(id) { mutableMapOf<String, Pair<HolderPlace, Int>>() }
-    val collator = remember { java.text.Collator.getInstance() }
-    val groups = remember(holders) {
-        holders?.let { list ->
-            list.filter { it.key.pkg !in placed }
-                .sortedWith(compareBy(collator) { labels.label(it.key) })
-                .forEach { placed[it.key.pkg.orEmpty()] = holderPlace(def, it) to placed.size }
-            list.sortedBy { placed[it.key.pkg]?.second ?: Int.MAX_VALUE }.groupBy { placed[it.key.pkg]?.first ?: HolderPlace.FIXED }
+    val keys = remember(holders) { holders?.map { it.key } }
+    val order by produceState<Map<AppKey, Pair<HolderPlace, Int>>>(emptyMap(), id, keys) {
+        val new = holders.orEmpty().filterNot { it.key in value }
+        if (new.isEmpty()) return@produceState
+        val next = withContext(Dispatchers.IO) {
+            val collator = java.text.Collator.getInstance()
+            new.map { it to labels.label(it.key) }.sortedWith(compareBy(collator) { it.second }).map { it.first }
         }
+        value = value + next.mapIndexed { i, h -> h.key to (holderPlace(def, h) to (value.size + i)) }
+    }
+    val groups = remember(holders, order) {
+        holders?.filter { it.key in order }?.sortedBy { order.getValue(it.key).second }
+            ?.groupBy { order.getValue(it.key).first }
     }
 
     // A switch asks first, saying what it turns off or gives back.
@@ -204,9 +215,10 @@ internal fun CapabilityScreen(controller: MonitorController, labels: AppLabels, 
 
     fun change(h: CapabilityHolder, on: Boolean) {
         val pkg = h.key.pkg ?: return
+        failed = failed - pkg
         pending = pending + (pkg to on)
         scope.launch {
-            val ok = controller.changeCapability(def, h.key, on)
+            val ok = controller.changeCapability(def, h, on)
             failed = if (ok) failed - pkg else failed + pkg
             pending = pending - pkg
         }
@@ -235,9 +247,8 @@ internal fun CapabilityScreen(controller: MonitorController, labels: AppLabels, 
     SubScreen(capabilityLabel(def), onBack) { padding ->
         LazyColumn(Modifier.fillMaxSize().padding(padding), contentPadding = PaddingValues(16.dp)) {
             item(key = "about") {
-                CapabilityAbout(def, requested.map { permissionLabels[it] ?: it }, groups?.let { g ->
-                    val all = g.values.flatten()
-                    val on = all.count { pending[it.key.pkg] ?: it.holding }
+                CapabilityAbout(def, requested.map { permissionLabels[it] ?: it }, holders?.let { all ->
+                    val on = all.count { it.holding }
                     on to all.size - on
                 })
                 if (networkUnsupported) {
@@ -246,7 +257,7 @@ internal fun CapabilityScreen(controller: MonitorController, labels: AppLabels, 
                 }
             }
             when {
-                snapshot == null -> item(key = "loading") {
+                snapshot == null || !holders.isNullOrEmpty() && order.isEmpty() -> item(key = "loading") {
                     Box(Modifier.fillMaxWidth().padding(top = 48.dp), contentAlignment = Alignment.Center) {
                         CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(22.dp),
                             color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -259,23 +270,23 @@ internal fun CapabilityScreen(controller: MonitorController, labels: AppLabels, 
                     item(key = "title-$place") {
                         GroupTitle(stringResource(place.title)) { TrailingValue(formatCount(list.size.toLong())) }
                     }
-                    item(key = "list-$place") {
-                        Card {
-                            list.forEachIndexed { index, h ->
-                                if (index > 0) InsetDivider()
-                                CapabilityRow(h, labels, permissionLabels, showNames = def.kind == CapabilityKind.PERMISSIONS,
-                                    asked = pending[h.key.pkg], failed = h.key.pkg in failed,
-                                    switch = place == HolderPlace.MANAGED, canChange = monitor.running,
-                                    onOpenApp = onOpenApp) { on -> asking = h to on }
-                            }
+                    itemsIndexed(list, key = { _, h -> "app:${h.key.pkg}" }) { index, h ->
+                        CardSlice(index == 0, index == list.lastIndex) {
+                            if (index > 0) InsetDivider()
+                            CapabilityRow(h, labels, permissionLabels, showNames = def.kind == CapabilityKind.PERMISSIONS,
+                                asked = pending[h.key.pkg], failed = h.key.pkg in failed,
+                                switch = holderPlace(def, h) == HolderPlace.MANAGED, canChange = status.first,
+                                onOpenApp = onOpenApp) { on -> asking = h to on }
                         }
+                    }
+                    item(key = "footer-$place") {
                         place.footer?.let { GroupFooter(stringResource(it)) }
                         Spacer(Modifier.height(16.dp))
                     }
                 }
             }
             item(key = "footer") {
-                if (def.editable && !networkUnsupported && !monitor.running) {
+                if (def.editable && !networkUnsupported && !status.first) {
                     GroupFooter(stringResource(R.string.capability_change_needs_monitor), warning = true)
                 }
                 if (def.kind == CapabilityKind.ACCESSIBILITY || def.kind == CapabilityKind.LISTENER) {
@@ -344,7 +355,7 @@ private fun CapabilityRow(h: CapabilityHolder, labels: AppLabels, permissionLabe
     val pkg = h.key.pkg.orEmpty()
     val state = when {
         failed -> stringResource(R.string.capability_change_failed)
-        asked == null && !h.holding && h.owned -> stringResource(R.string.capability_turned_off_here)
+        !h.holding && h.owned -> stringResource(R.string.capability_turned_off_here)
         showNames && h.granted.isNotEmpty() -> h.granted.joinToString("、") { permissionLabels[it] ?: it.substringAfterLast('.') }
         else -> null
     }
@@ -354,10 +365,7 @@ private fun CapabilityRow(h: CapabilityHolder, labels: AppLabels, permissionLabe
         leading = { AppIcon(labels, pkg, 36) },
         onClick = { if (h.key.uid >= 0) onOpenApp(h.key) }) {
         when {
-            asked != null -> Box(Modifier.size(width = 52.dp, height = 32.dp), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(18.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-            switch -> JiumiSwitch(h.holding, enabled = canChange, onCheckedChange = onChange)
+            switch -> JiumiSwitch(asked ?: h.switchOn, enabled = canChange) { if (asked == null) onChange(it) }
             else -> Chevron()
         }
     }

@@ -22,6 +22,8 @@ import java.io.File
  */
 internal class AppAccess(context: Context, directory: File, private val self: String) {
     private val pm = context.packageManager
+    private val opReads = java.util.concurrent.Executors.newFixedThreadPool(3)
+    private val overviewReads = java.util.concurrent.Executors.newFixedThreadPool(3)
     private val ledger = AtomicFile(File(directory, "app-access.json"))
 
     private data class Target(
@@ -42,11 +44,22 @@ internal class AppAccess(context: Context, directory: File, private val self: St
             else -> null
         }
     }
-    private data class Grant(val name: String, val allowed: Boolean?, val editable: Boolean, val role: Boolean = false)
     private data class Firewall(val enabled: Boolean, val denied: Boolean, val boot: String)
 
+    fun run(pkg: String, uid: Int, user: Int, action: String, permission: String, expert: Boolean): JSONObject {
+        // A slow, read-only op query must not prevent a permission switch from taking effect.
+        return if (action == "ops" || action == "restrictions") access(pkg, uid, user, action, permission, expert)
+            else synchronized(this) { access(pkg, uid, user, action, permission, expert) }
+    }
+
     @Synchronized
-    fun run(pkg: String, uid: Int, user: Int, action: String, permission: String, expert: Boolean): JSONObject = runCatching {
+    private fun readLedger(): JSONObject =
+        if (ledger.baseFile.exists()) JSONObject(ledger.readFully().decodeToString()) else JSONObject()
+
+    private fun access(pkg: String, uid: Int, user: Int, action: String, permission: String, expert: Boolean): JSONObject = runCatching {
+        if (action == "restrictions" || action == "restrict" || action == "undoRestriction") {
+            return restrictions(pkg, uid, user, action, permission)
+        }
         require(action in actions)
         val ops = action.startsWith("op")
         val network = action.startsWith("network")
@@ -68,16 +81,124 @@ internal class AppAccess(context: Context, directory: File, private val self: St
         if (network && permission.isNotEmpty() && target.installedAt.toString() != permission) {
             return JSONObject().put("stale", true)
         }
-        val saved = if (ledger.baseFile.exists()) JSONObject(ledger.readFully().decodeToString()) else JSONObject()
+        val saved = readLedger()
         val warn = target.warn.toMutableSet()
         val result = when {
-            network -> network(target, saved, action, warn)
+            network -> network(target, saved, action, warn, reapply = permission.isNotEmpty())
             ops -> ops(target, saved, action, permission.split(','))
             action in backgroundActions -> background(target, saved, action)
             else -> permissions(target, saved, action, permission)
         }
         result.put("peers", JSONArray(target.peers)).put("warn", JSONArray(warn.sorted()))
     }.getOrElse { JSONObject().put("lock", "unknown") }
+
+    /** A summary is advisory. Every selected operation gets a fresh check under the write lock. */
+    private fun restrictions(pkg: String, uid: Int, user: Int, action: String, payload: String): JSONObject {
+        val unknown = JSONObject().put("lock", "unknown")
+        val t = target(pkg, uid, user, expert = false) ?: return unknown
+        val read = action == "restrictions"
+        val request = if (read) null else JSONObject(payload)
+        val item = request?.let { Restriction.valueOf(it.getString("item")) }
+        val batch = request?.getString("batch").orEmpty()
+        val undo = action == "undoRestriction"
+        if (!read && (t.lock != null || t.installedAt <= 0 || t.peers.isNotEmpty() ||
+                request?.optLong("installedAt") != t.installedAt || batch.isBlank())) return unknown
+        val saved = readLedger()
+        val receipt = RestrictionReceipt(saved, t.identity)
+        val wanted = if (item == null) Restriction.entries.toSet() else setOf(item)
+        val readings = mutableMapOf<Restriction, RestrictionReading>()
+        val summary = JSONObject().put("installedAt", t.installedAt).put("batch", receipt.id)
+        val opTasks = wanted.filter { it.op != null }.associateWith { r ->
+            opReads.submit<OpState?> { opState(t, checkNotNull(r.op)) }
+        }
+        val runtimeNotifications = android.os.Build.VERSION.SDK_INT >= 33
+        // The read-only branches share no mutable state. Keep the slow package dump off the
+        // critical path of the firewall and process checks.
+        val networkRead = if (read) overviewReads.submit<JSONObject> {
+            network(t, JSONObject(saved.toString()), "network", mutableSetOf())
+        } else null
+        val grantRead = if (read && runtimeNotifications) overviewReads.submit<List<Grant>?> {
+            grants(t, HashMap())
+        } else null
+        if (Restriction.STANDBY in wanted) {
+            val bg = if (read) background(t, saved, "background").also { summary.put("background", it) }
+                else null
+            val bucket = if (read) bg?.opt("bucket") as? Int else bucket(t)
+            readings[Restriction.STANDBY] = standbyReading(bucket,
+                saved.optJSONObject("background:${t.identity}")?.has("bucket") == true)
+        }
+        if (Restriction.NETWORK in wanted) {
+            val net = networkRead?.get() ?: network(t, saved, "network", mutableSetOf())
+            readings[Restriction.NETWORK] = when {
+                net.optBoolean("failed") || net.optString("lock") == "unknown" -> RestrictionReading(RestrictionState.UNKNOWN)
+                net.optString("lock") == "unsupported" -> RestrictionReading(RestrictionState.UNSUPPORTED)
+                net.opt("allowed") == false -> RestrictionReading(RestrictionState.RESTRICTED,
+                    net.optBoolean("owned") && net.optString("lock").isEmpty())
+                net.optString("lock").isNotEmpty() || net.optBoolean("owned") -> RestrictionReading(RestrictionState.LOCKED)
+                net.opt("allowed") == true -> RestrictionReading(RestrictionState.AVAILABLE)
+                else -> RestrictionReading(RestrictionState.UNKNOWN)
+            }
+        }
+        if (opTasks.isNotEmpty()) {
+            val info = runCatching { pm.getPackageInfo(pkg, PackageManager.GET_PERMISSIONS) }.getOrNull()
+                ?.takeIf { it.firstInstallTime == t.installedAt && it.applicationInfo?.uid == uid }
+            val requested = info?.requestedPermissions.orEmpty().toSet()
+            for ((r, task) in opTasks) {
+                val op = task.get()
+                val permission = r.permission
+                val original = saved.optJSONObject("ops:${t.identity}")?.optString(r.op).orEmpty()
+                readings[r] = if (r == Restriction.NOTIFICATION && runtimeNotifications) {
+                    val grants = if (grantRead != null) grantRead.get() else grants(t, HashMap())
+                    val grant = grants?.find { it.name == permission }
+                    when {
+                        grant?.allowed == false -> RestrictionReading(RestrictionState.RESTRICTED, grant.editable &&
+                            saved.optJSONObject("permissions:${t.identity}")?.optBoolean(permission) == true)
+                        op?.denied == true -> RestrictionReading(RestrictionState.RESTRICTED)
+                        grant == null && info != null && permission !in requested -> RestrictionReading(RestrictionState.UNSUPPORTED)
+                        grant?.allowed == null -> RestrictionReading(RestrictionState.UNKNOWN)
+                        !grant.editable -> RestrictionReading(RestrictionState.LOCKED)
+                        else -> RestrictionReading(RestrictionState.AVAILABLE)
+                    }
+                } else operationReading(r, op, permission == null || permission in requested ||
+                    r == Restriction.NOTIFICATION, original)
+            }
+        }
+        if (read) {
+            val restorable = JSONArray()
+            val editable = t.lock == null && t.installedAt > 0 && t.peers.isEmpty()
+            for (r in Restriction.entries) {
+                val reading = readings.getValue(r)
+                val state = if (!editable && reading.state == RestrictionState.AVAILABLE) RestrictionState.LOCKED else reading.state
+                summary.put(r.name, state.name)
+                if (editable && reading.owned && receipt.contains(r)) restorable.put(r.name)
+            }
+            return summary.put("restorable", restorable)
+        }
+        requireNotNull(item)
+        if (!readings.getValue(item).canChange(undo, item, receipt, batch) ||
+            target(pkg, uid, user, false) != t) return unknown
+        val originalBucket = saved.optJSONObject("background:${t.identity}")?.optInt("bucket")
+        val result = when {
+            item == Restriction.NETWORK -> network(t, saved, if (undo) "networkAllow" else "networkDeny", mutableSetOf())
+            item == Restriction.STANDBY -> background(t, saved, if (undo) "bucketRestore" else "bucketRestrict")
+            item == Restriction.NOTIFICATION && runtimeNotifications ->
+                permissions(t, saved, if (undo) "restoreAll" else "deny", checkNotNull(item.permission))
+            else -> ops(t, saved, if (undo) "opAllow" else "opDeny", listOf(checkNotNull(item.op)))
+        }
+        val ok = result.optString("lock").isEmpty() && !result.optBoolean("failed") &&
+            (result.optJSONArray("failed")?.length() ?: 0) == 0 && when {
+                item == Restriction.NETWORK -> result.opt("allowed") == undo && result.optBoolean("owned") != undo
+                item == Restriction.STANDBY -> if (undo) originalBucket != null && result.opt("bucket") == originalBucket
+                    else result.optBoolean("bucketOwned")
+                result.has("rows") -> result.optInt("changed") == 1
+                else -> result.optJSONArray("ops")?.optJSONObject(0)?.opt("allowed") == undo
+            }
+        if (ok) {
+            if (undo) receipt.forget(item) else receipt.record(item, batch)
+            write(saved)
+        }
+        return result.put("verified", ok)
+    }
 
     @Synchronized
     fun ownedNetworkRules(user: Int): JSONArray {
@@ -114,85 +235,79 @@ internal class AppAccess(context: Context, directory: File, private val self: St
             ProbeMain.log("access command ${commandHead(args.toList())}: ${elapsed} ms" +
                 (failure?.let { ", ${it.javaClass.simpleName}: ${it.message}" } ?: ", exit ${result.getOrNull()?.exitCode}"))
         }
-        return result.getOrNull()?.takeIf { it.exitCode == 0 }?.output?.trimEnd()
+        return result.getOrNull()?.takeIf { it.exitCode == 0 && !it.truncated }?.output?.trimEnd()
     }
 
     private fun target(pkg: String, uid: Int, user: Int, expert: Boolean): Target? {
         if (uid < 0 || uid / USER_RANGE != user) return null
-        val listed = command("cmd", "package", "list", "packages", "--user", "$user", "-U", "--uid", "$uid") ?: return null
-        val rows = listed.lines().filter(String::isNotBlank).map { packageRow.matchEntire(it.trim()) ?: return null }
-        if (rows.none { it.groupValues[1] == pkg && it.groupValues[2] == "$uid" }) return null
+        // The monitor has shell visibility. Do not start a command process for every identity check.
+        val packages = runCatching { pm.getPackagesForUid(uid) }.getOrNull() ?: return null
+        if (pkg !in packages) return null
         val info = if (user == 0) runCatching { pm.getPackageInfo(pkg, 0) }.getOrNull() else null
-        val shared = rows.size != 1
+        val shared = packages.size != 1
         val lock = when {
             pkg == self || uid % USER_RANGE < 10_000 || (info?.applicationInfo?.flags ?: 0) and ApplicationInfo.FLAG_PERSISTENT != 0 -> "protected"
             shared && !expert -> "shared"
             info == null || info.applicationInfo?.uid != uid -> "unknown"
             else -> null
         }
-        val peers = rows.map { it.groupValues[1] }.filter { it != pkg }.distinct().sorted()
+        val peers = packages.filter { it != pkg }.distinct().sorted()
         val installedAt = info?.firstInstallTime ?: 0
         return Target(pkg, uid, user, lock, "$uid:$installedAt:$pkg", peers, expert,
             if (shared && lock == null) setOf("shared") else emptySet(), installedAt)
     }
 
-    private fun grants(t: Target): List<Grant>? {
+    /** Read the requested flags and the system/policy locks for this same installation. */
+    private fun grants(t: Target, dangerous: MutableMap<String, Boolean>): List<Grant>? {
         val dump = command("dumpsys", "package", t.pkg) ?: return null
         val permissions = PackageDump.permissions(dump, t.pkg, t.uid % USER_RANGE, t.user) ?: return null
+        val info = if (t.user == 0) runCatching { pm.getPackageInfo(t.pkg, PackageManager.GET_PERMISSIONS) }.getOrNull() else null
+        if (info != null && (info.applicationInfo?.uid != t.uid || info.firstInstallTime != t.installedAt)) return null
+        val runtimeApp = (info?.applicationInfo?.targetSdkVersion ?: 0) >= 23
+        val flags = info?.requestedPermissionsFlags
+        val indices = info?.requestedPermissions.orEmpty().withIndex().associate { it.value to it.index }
         return permissions.requested.map { name ->
-            val state = permissions.runtime[name] ?: permissions.installed[name]
-            val flags = state?.flags.orEmpty()
-            val info = runCatching { pm.getPermissionInfo(name, 0) }.getOrNull()
-            // The system refuses fixed grants; a role's grant may be taken back, in expert mode only.
-            val editable = t.lock == null && name in permissions.runtime &&
-                info?.protection == PermissionInfo.PROTECTION_DANGEROUS &&
-                flags.none { it == "SYSTEM_FIXED" || it == "POLICY_FIXED" || it == "GRANTED_BY_ROLE" && !t.expert }
-            Grant(name, state?.allowed, editable, "GRANTED_BY_ROLE" in flags)
+            val granted = indices[name]?.let { flags?.getOrNull(it) }?.let { it and REQUESTED_PERMISSION_GRANTED != 0 }
+            val isDangerous = t.lock == null && name in indices && dangerous.getOrPut(name) {
+                runCatching { pm.getPermissionInfo(name, 0).protection == PermissionInfo.PROTECTION_DANGEROUS }.getOrDefault(false)
+            }
+            permissionGrant(name, permissions, granted, runtimeApp, isDangerous, t.lock != null, t.expert)
         }
     }
 
     private fun permissions(t: Target, saved: JSONObject, action: String, name: String): JSONObject {
-        var rows = grants(t) ?: return JSONObject().put("lock", "unknown")
+        val dangerous = HashMap<String, Boolean>()
+        var rows = grants(t, dangerous) ?: return JSONObject().put("lock", "unknown")
         val key = "permissions:${t.identity}"
         val owned = saved.optJSONObject(key) ?: JSONObject().also { saved.put(key, it) }
-        val changes = when (action) {
-            // Several names of one group may be changed in one call, comma-separated.
-            "deny", "allow" -> name.split(',').toSet().let { names -> rows.filter { it.name in names } }
-            "denyAll" -> rows.filter { it.editable && it.allowed == true }
-            "restoreAll" -> rows.filter { it.editable && owned.optBoolean(it.name) && it.allowed == false }
-            else -> emptyList()
-        }
-        val failed = JSONArray()
-        var changed = 0
-        val allow = action == "allow" || action == "restoreAll"
-        for (row in changes) {
-            if (!row.editable || target(t.pkg, t.uid, t.user, t.expert) != t) {
-                failed.put(row.name)
-                continue
+        val changes = PermissionChanges(rows, action, name, owned.keys().asSequence().filter { owned.optBoolean(it) }.toSet())
+        val writes = changes.writes
+        if (writes.isNotEmpty()) {
+            // Check storage before revoking. Never record unattempted permissions as ours to restore.
+            if (!changes.allow) write(saved)
+            val completed = HashSet<String>()
+            val verb = if (changes.allow) "grant" else "revoke"
+            for (permission in writes) {
+                if (target(t.pkg, t.uid, t.user, t.expert) != t) return JSONObject().put("lock", "unknown")
+                if (command("cmd", "package", verb, "--user", "${t.user}", t.pkg, permission) != null) completed += permission
             }
-            if (row.allowed == allow) continue
-            if (!allow) {
-                owned.put(row.name, true)
-                write(saved)
+            // A later write can change earlier ones in the same group. Read back the whole batch once.
+            rows = grants(t, dangerous) ?: return JSONObject().put("lock", "unknown")
+            for (row in rows) {
+                if (row.allowed == true) {
+                    owned.remove(row.name)
+                    if (row.name == Restriction.NOTIFICATION.permission) RestrictionReceipt(saved, t.identity).forget(Restriction.NOTIFICATION)
+                }
+                if (!changes.allow && row.allowed == false && row.name in completed) {
+                    owned.put(row.name, true)
+                    if (row.name == Restriction.NOTIFICATION.permission) RestrictionReceipt(saved, t.identity).forget(Restriction.NOTIFICATION)
+                }
             }
-            val verb = if (allow) "grant" else "revoke"
-            command("pm", verb, "--user", "${t.user}", t.pkg, row.name)
-            val current = grants(t)
-            if (current == null) {
-                failed.put(row.name)
-                return JSONObject().put("lock", "unknown").put("failed", failed).put("changed", changed)
-            }
-            rows = current
-            if (current.firstOrNull { it.name == row.name }?.allowed == allow) {
-                changed++
-                if (allow) owned.remove(row.name)
-            } else {
-                if (!allow && current.any { it.name == row.name && it.allowed == true }) owned.remove(row.name)
-                failed.put(row.name)
-            }
+            if (owned.length() == 0) saved.remove(key)
             write(saved)
         }
-        if (action in setOf("deny", "allow")) name.split(',').filter { n -> changes.none { it.name == n } }.forEach(failed::put)
+        val failed = changes.failed(rows)
+        val changed = writes.count { it !in failed }
         return JSONObject().put("lock", t.lock)
             .put("rows", JSONArray(rows.map {
                 JSONObject().put("name", it.name).put("allowed", it.allowed).put("editable", it.editable).put("role", it.role)
@@ -200,7 +315,7 @@ internal class AppAccess(context: Context, directory: File, private val self: St
             .put("restore", rows.any { it.editable && it.allowed == false && owned.optBoolean(it.name) })
             // The permissions this app turned off and that are still off: the ones it may turn back on.
             .put("owned", JSONArray(rows.filter { it.allowed == false && owned.optBoolean(it.name) }.map { it.name }))
-            .put("changed", changed).put("failed", failed)
+            .put("changed", changed).put("failed", JSONArray(failed))
     }
 
     private fun connectivity(vararg args: String) = command("cmd", "connectivity", *args)
@@ -248,7 +363,8 @@ internal class AppAccess(context: Context, directory: File, private val self: St
         }
     }
 
-    private fun network(t: Target, saved: JSONObject, action: String, warn: MutableSet<String>): JSONObject {
+    private fun network(t: Target, saved: JSONObject, action: String, warn: MutableSet<String>,
+                        reapply: Boolean = false): JSONObject {
         val before = firewall(t.pkg) ?: return JSONObject().put("lock", t.lock ?: "unsupported")
         val owned = "network:${t.identity}"
         val ownsRule = saved.optString(owned) == before.boot
@@ -266,6 +382,8 @@ internal class AppAccess(context: Context, directory: File, private val self: St
             }
             val allow = action == "networkAllow"
             if (!allow) {
+                // Only automatic reapplication may inherit a batch receipt across boots.
+                if (!before.denied && !reapply) RestrictionReceipt(saved, t.identity).forget(Restriction.NETWORK)
                 saved.put(owned, before.boot)
                 if (!before.enabled) saved.put("chain", before.boot)
                 write(saved)
@@ -279,6 +397,7 @@ internal class AppAccess(context: Context, directory: File, private val self: St
             error = if (allow) after.denied else !after.denied || !after.enabled
             if (!after.denied) {
                 saved.remove(owned)
+                RestrictionReceipt(saved, t.identity).forget(Restriction.NETWORK)
                 if (saved.optString("chain") == before.boot && chainRules()?.isEmpty() == true) {
                     if (after.enabled) connectivity("set-chain3-enabled", "false")
                     if (firewall(t.pkg)?.enabled == false) saved.remove("chain")
@@ -295,7 +414,7 @@ internal class AppAccess(context: Context, directory: File, private val self: St
 
     /** [op]'s modes for [t], read one op at a time so package and UID modes are told apart. */
     private fun opState(t: Target, op: String): OpState? =
-        command("appops", "get", "--user", "${t.user}", t.pkg, op)?.let { opState(it, op) }
+        command("cmd", "appops", "get", "--user", "${t.user}", t.pkg, op)?.let { opState(it, op) }
 
     /** Sets and restores only the selected package's mode. A UID denial or unowned package denial is read-only. */
     private fun ops(t: Target, saved: JSONObject, action: String, names: List<String>): JSONObject {
@@ -303,9 +422,15 @@ internal class AppAccess(context: Context, directory: File, private val self: St
         val key = "ops:${t.identity}"
         val owned = saved.optJSONObject(key) ?: JSONObject().also { saved.put(key, it) }
         val failed = JSONArray()
-        if (action != "ops") {
+        val states = if (action == "ops") {
+            // Each answer distinguishes UID and package modes. Limit simultaneous command processes.
+            val reads = names.distinct().associateWith { op -> opReads.submit<OpState?> { opState(t, op) } }
+            reads.mapValuesTo(LinkedHashMap()) { it.value.get() }
+        } else {
+            val states = mutableMapOf<String, OpState?>()
             val op = names.single()
             val before = opState(t, op)
+            states[op] = before
             val savedMode = owned.optString(op)
             if (lock != null || before == null || before.editLock(savedMode) != null ||
                 target(t.pkg, t.uid, t.user, t.expert) != t
@@ -316,22 +441,26 @@ internal class AppAccess(context: Context, directory: File, private val self: St
                 if (before.denied == allow) {
                     val desiredMode = if (allow) savedMode else "ignore"
                     if (!allow) {
+                        Restriction.entries.find { it.op == op }?.let { RestrictionReceipt(saved, t.identity).forget(it) }
                         owned.put(op, before.packageMode)
                         write(saved)
                     }
-                    command("appops", "set", "--user", "${t.user}", t.pkg, op, desiredMode)
+                    command("cmd", "appops", "set", "--user", "${t.user}", t.pkg, op, desiredMode)
                     val after = opState(t, op)
+                    states[op] = after
                     if (after == null || after.packageMode != desiredMode || after.denied == allow) failed.put(op)
                     if (after != null && after.pkg != "ignore") {
                         owned.remove(op)
+                        Restriction.entries.find { it.op == op }?.let { RestrictionReceipt(saved, t.identity).forget(it) }
                         write(saved)
                     }
                 }
             }
+            states
         }
         val rows = JSONArray()
-        for (op in names) {
-            val state = opState(t, op) ?: continue
+        for ((op, state) in states) {
+            if (state == null) continue
             rows.put(JSONObject().put("op", op).put("mode", state.mode).put("allowed", !state.denied)
                 .put("lock", state.editLock(owned.optString(op))))
         }
@@ -372,6 +501,7 @@ internal class AppAccess(context: Context, directory: File, private val self: St
                     val before = bucket(t)
                     if (before == null || before < BUCKET_ACTIVE || android.os.Build.VERSION.SDK_INT < 30) failed = true
                     else if (before < BUCKET_RESTRICTED) {
+                        RestrictionReceipt(saved, t.identity).forget(Restriction.STANDBY)
                         owned.put("bucket", before)
                         saved.put(key, owned)
                         write(saved)
@@ -384,11 +514,15 @@ internal class AppAccess(context: Context, directory: File, private val self: St
                 }
                 "bucketRestore" -> {
                     val original = owned.optInt("bucket", -1)
-                    if (bucket(t) == BUCKET_RESTRICTED) {
+                    if (original < BUCKET_ACTIVE || original >= BUCKET_RESTRICTED) failed = true
+                    else if (bucket(t) == BUCKET_RESTRICTED) {
                         command("am", "set-standby-bucket", "--user", "${t.user}", t.pkg, bucketName(original))
                         failed = bucket(t)?.let { it >= BUCKET_RESTRICTED } != false
                     }
-                    if (!failed) owned.remove("bucket")
+                    if (!failed) {
+                        owned.remove("bucket")
+                        RestrictionReceipt(saved, t.identity).forget(Restriction.STANDBY)
+                    }
                 }
                 "batteryRemove" -> when (battery(t.pkg)) {
                     BATTERY_USER -> {
@@ -432,10 +566,9 @@ internal class AppAccess(context: Context, directory: File, private val self: St
      * permissions and app ops it turned off, a restricted standby bucket, a removed battery exemption.
      * Network rules are listed by [ownedNetworkRules]. An app installed again since is left out.
      */
-    @Synchronized
     fun ownedChanges(user: Int): JSONArray {
-        if (!ledger.baseFile.exists()) return JSONArray()
-        val saved = JSONObject(ledger.readFully().decodeToString())
+        // Rechecking many apps can take seconds. Only the ledger read must exclude writers.
+        val saved = readLedger()
         val byIdentity = LinkedHashMap<String, JSONObject>()
         for (key in saved.keys()) {
             val kind = key.substringBefore(':')
@@ -451,7 +584,13 @@ internal class AppAccess(context: Context, directory: File, private val self: St
             val t = target(pkg, uid, user, false)?.takeIf { it.identity == identity } ?: continue
             val row = JSONObject().put("pkg", pkg).put("uid", uid).put("installedAt", t.installedAt)
             kinds.optJSONObject("permissions")?.let { owned ->
-                val off = grants(t)?.filter { it.allowed == false && owned.optBoolean(it.name) }?.map { it.name }.orEmpty()
+                val info = if (user == 0) runCatching { pm.getPackageInfo(pkg, PackageManager.GET_PERMISSIONS) }.getOrNull() else null
+                val off = if (info?.applicationInfo?.uid == uid && info.firstInstallTime == t.installedAt) {
+                    info.requestedPermissions.orEmpty().filterIndexed { index, name ->
+                        owned.optBoolean(name) && info.requestedPermissionsFlags?.getOrNull(index)
+                            ?.let { it and REQUESTED_PERMISSION_GRANTED == 0 } == true
+                    }
+                } else emptyList()
                 if (off.isNotEmpty()) row.put("permissions", JSONArray(off))
             }
             kinds.optJSONObject("ops")?.let { owned ->
@@ -476,15 +615,17 @@ internal class AppAccess(context: Context, directory: File, private val self: St
         val out = JSONObject()
         val byOp = JSONObject()
         val offByOp = JSONObject()
-        for (op in ops) {
-            if (!opName.matches(op)) continue
+        val reads = ops.distinct().filter(opName::matches).associateWith { op -> overviewReads.submit<Pair<List<String>, List<String>>?> {
             fun query(mode: String) = command("cmd", "appops", "query-op", "--user", "$user", op, mode)
                 ?.takeUnless { it.trimStart().startsWith("Error") }?.let(::packageLines)
-            val allowed = query("allow") ?: continue
+            val allowed = query("allow") ?: return@submit null
             // Set off explicitly: the rest of the apps holding the permission behind the op have it by default.
-            val ignored = query("ignore") ?: continue
-            val denied = query("deny") ?: continue
-            val off = (ignored + denied).distinct()
+            val ignored = query("ignore") ?: return@submit null
+            val denied = query("deny") ?: return@submit null
+            allowed to (ignored + denied).distinct()
+        } }
+        for ((op, read) in reads) {
+            val (allowed, off) = read.get() ?: continue
             byOp.put(op, JSONArray(allowed))
             offByOp.put(op, JSONArray(off))
         }
@@ -623,7 +764,6 @@ internal class AppAccess(context: Context, directory: File, private val self: St
         private val opRow = Regex("""(Uid mode: )?([A-Z0-9_]+): ([a-z]+)\b.*""")
         private val opList = Regex("""[A-Z0-9_]+(?:,[A-Z0-9_]+)*""")
         private val deniedModes = setOf("ignore", "deny", "errored")
-        private val packageRow = Regex("""package:([A-Za-z0-9_.]+)\s+uid:(\d+)""")
         private val userList = Regex("""UserInfo\{(\d+):[^}]*\}(?:\s+running)?""")
         private val permissionList = Regex("""[A-Za-z0-9_.]+(?:,[A-Za-z0-9_.]+)*""")
         private val firewallRow = Regex("""(\d+) ((?:[A-Z0-9_]+_MATCH)(?: [A-Z0-9_]+_MATCH)*)""")

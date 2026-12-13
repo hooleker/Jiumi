@@ -429,12 +429,17 @@ private enum class HomeView(val label: Int) {
  * What Android refused gave the app nothing, so it is marked on its row, not filtered for.
  */
 internal enum class TimelineFilter(val label: Int) {
-    ALL(R.string.filter_all), BACKGROUND(R.string.filter_background), LAUNCH(R.string.filter_launch);
+    ALL(R.string.filter_all), BACKGROUND(R.string.filter_background);
 
-    fun matches(item: TimelineItem): Boolean = when (this) {
-        ALL -> true
-        BACKGROUND -> (netView(item) ?: headOf(item)).let { isUnattended(it) || (it as? TimelineItem.NetItem)?.sentInBackground == true }
-        LAUNCH -> headOf(item) is TimelineItem.ProcessItem
+    fun matches(item: TimelineItem): Boolean {
+        // Starting a process isn't a permission access or evidence the app read anything.
+        if (headOf(item) is TimelineItem.ProcessItem) return false
+        return when (this) {
+            ALL -> true
+            BACKGROUND -> (netView(item) ?: headOf(item)).let {
+                isUnattended(it) || (it as? TimelineItem.NetItem)?.sentInBackground == true
+            }
+        }
     }
 }
 

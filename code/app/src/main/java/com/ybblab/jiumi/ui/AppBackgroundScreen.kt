@@ -43,18 +43,22 @@ internal fun AppBackgroundScreen(controller: MonitorController, labels: AppLabel
     val monitor by controller.state.collectAsStateWithLifecycle()
     var state by remember(key) { mutableStateOf<JSONObject?>(null) }
     var pending by remember(key) { mutableStateOf(true) }
-    var failed by remember(key) { mutableStateOf<String?>(null) }
+    var lastReadable by remember(key) { mutableStateOf<JSONObject?>(null) }
+    var operation by remember(key) { mutableStateOf<String?>(null) }
+    var outcome by remember(key) { mutableStateOf<BackgroundOutcome?>(null) }
     var askStop by remember(key) { mutableStateOf(false) }
     // Each change asks first.
     var asking by remember(key) { mutableStateOf<String?>(null) }
     fun run(action: String) {
         if (pending) return
         pending = true
-        failed = null
+        operation = action
+        outcome = null
         scope.launch {
             val result = controller.background(key, action)
             state = result
-            if (result == null || result.optBoolean("failed")) failed = action
+            if (result.isReadable()) lastReadable = result
+            outcome = backgroundOutcome(action, result)
             pending = false
         }
     }
@@ -62,19 +66,27 @@ internal fun AppBackgroundScreen(controller: MonitorController, labels: AppLabel
     fun reload() {
         if (pending) return
         pending = true
-        failed = null
+        operation = null
+        outcome = null
         scope.launch {
-            state = controller.background(key)
+            val result = controller.background(key)
+            state = result
+            if (result.isReadable()) lastReadable = result
             pending = false
         }
     }
     LaunchedEffect(key, monitor.running) {
-        state = controller.background(key)
+        if (pending && operation != null) return@LaunchedEffect
+        pending = true
+        val result = controller.background(key)
+        state = result
+        if (result.isReadable()) lastReadable = result
         pending = false
     }
-    val current = state
-    val lock = current?.optString("lock").orEmpty()
-    val editable = lock.isEmpty() && current != null
+    val lock = state?.optString("lock").orEmpty()
+    // If an operation loses its reply, keep its row visible for feedback but don't edit stale state.
+    val current = state.takeIf { it.isReadable() } ?: lastReadable.takeIf { operation != null }
+    val editable = state.isReadable() && lock.isEmpty()
     val running = current?.takeIf { it.has("running") && !it.isNull("running") }?.optBoolean("running")
     val bucket = current?.takeIf { it.has("bucket") && !it.isNull("bucket") }?.optInt("bucket")
     val bucketOwned = current?.optBoolean("bucketOwned") == true
@@ -87,7 +99,7 @@ internal fun AppBackgroundScreen(controller: MonitorController, labels: AppLabel
             Text(labels.label(key), Modifier.padding(horizontal = 4.dp), style = MaterialTheme.typography.bodyMedium, color = Ink.primary)
             key.pkg?.let { CopyablePackageText(it, color = Ink.secondary) }
             Spacer(Modifier.height(16.dp))
-            if (current != null && lock != "monitor" && lock != "timeout") {
+            if (current != null) {
                 Card {
                     ListRow(stringResource(R.string.background_running),
                         leading = { IconTile(JiumiIcons.Activity) }) {
@@ -103,6 +115,7 @@ internal fun AppBackgroundScreen(controller: MonitorController, labels: AppLabel
                             onClick = if (!pending) ({ askStop = true }) else null)
                     }
                 }
+                if (operation == "forceStop") BackgroundFeedback(operation, outcome, pending, ::reload)
                 GroupFooter(stringResource(R.string.background_force_stop_desc))
 
                 Spacer(Modifier.height(16.dp))
@@ -119,6 +132,9 @@ internal fun AppBackgroundScreen(controller: MonitorController, labels: AppLabel
                             asking = if (it) "bucketRestrict" else "bucketRestore"
                         } else TrailingValue(stringResource(R.string.access_read_only))
                     }
+                }
+                if (operation == "bucketRestrict" || operation == "bucketRestore") {
+                    BackgroundFeedback(operation, outcome, pending, ::reload)
                 }
                 GroupFooter(stringResource(R.string.background_restrict_desc))
 
@@ -140,11 +156,16 @@ internal fun AppBackgroundScreen(controller: MonitorController, labels: AppLabel
                         } else TrailingValue(stringResource(R.string.access_read_only))
                     }
                 }
+                if (operation == "batteryRemove" || operation == "batteryRestore") {
+                    BackgroundFeedback(operation, outcome, pending, ::reload)
+                }
                 GroupFooter(stringResource(R.string.background_battery_desc))
+                if (editable) BackgroundOps(controller, key)
             }
             when {
-                pending -> GroupFooter(stringResource(if (current == null) R.string.access_reading else R.string.access_applying))
-                current == null -> Feedback(stringResource(R.string.access_unknown), ::reload)
+                pending && operation == null -> GroupFooter(stringResource(R.string.access_reading))
+                operation != null -> Unit // Action feedback is next to its own control.
+                state == null -> Feedback(stringResource(R.string.access_unknown), ::reload)
                 lock == "timeout" -> Feedback(stringResource(R.string.access_timeout), ::reload)
                 lock == "monitor" -> GroupFooter(stringResource(R.string.background_needs_monitor))
                 lock.isNotEmpty() -> GroupFooter(stringResource(when (lock) {
@@ -152,7 +173,6 @@ internal fun AppBackgroundScreen(controller: MonitorController, labels: AppLabel
                     "protected" -> R.string.access_lock_protected
                     else -> R.string.access_unknown
                 }))
-                failed != null -> GroupFooter(stringResource(R.string.background_failed), warning = true)
             }
         }
     }
@@ -184,6 +204,42 @@ internal fun AppBackgroundScreen(controller: MonitorController, labels: AppLabel
         onDismiss = { askStop = false },
         confirmColor = StatusWarning
     )
+}
+
+/** A management reply is usable only when it contains state, not a monitor/timeout placeholder. */
+private fun JSONObject?.isReadable(): Boolean =
+    this != null && optString("lock").let { it != "monitor" && it != "timeout" }
+
+internal enum class BackgroundOutcome { APPLIED, FAILED, UNKNOWN }
+
+internal fun backgroundOutcome(action: String, result: JSONObject?): BackgroundOutcome {
+    if (result?.optBoolean("failed") == true) return BackgroundOutcome.FAILED
+    if (result == null || result.optString("lock").isNotEmpty() || !result.has("failed")) {
+        return BackgroundOutcome.UNKNOWN
+    }
+    if (action == "bucketRestrict" || action == "bucketRestore") {
+        val bucket = result.optInt("bucket", -1)
+        if (bucket < 0) return BackgroundOutcome.UNKNOWN
+        val matches = if (action == "bucketRestrict") bucket == RESTRICTED_BUCKET
+            else bucket in ACTIVE_BUCKET until RESTRICTED_BUCKET
+        return if (matches) BackgroundOutcome.APPLIED else BackgroundOutcome.FAILED
+    }
+    return BackgroundOutcome.APPLIED
+}
+
+@Composable
+private fun BackgroundFeedback(action: String?, outcome: BackgroundOutcome?, pending: Boolean, reload: () -> Unit) {
+    val message = when {
+        pending -> R.string.access_applying
+        outcome == BackgroundOutcome.FAILED -> R.string.background_failed
+        outcome == BackgroundOutcome.UNKNOWN -> R.string.background_unverified
+        outcome != BackgroundOutcome.APPLIED -> return
+        action == "bucketRestrict" -> R.string.background_restrict_applied
+        action == "bucketRestore" -> R.string.background_restrict_removed
+        else -> return // Other successful changes are already shown by their row's state.
+    }
+    if (!pending && outcome == BackgroundOutcome.UNKNOWN) Feedback(stringResource(message), reload)
+    else GroupFooter(stringResource(message), warning = outcome == BackgroundOutcome.FAILED)
 }
 
 @Composable

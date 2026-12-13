@@ -20,6 +20,8 @@ import kotlinx.coroutines.flow.asStateFlow
  */
 enum class AccessMethod { WIRELESS, NETWORK, SHIZUKU, ROOT }
 
+internal data class RootCommandResult(val exitCode: Int, val output: String)
+
 /** The chosen [AccessMethod], kept across restarts, and the privileged launchers. */
 class Access(context: Context) {
     private val prefs = context.getSharedPreferences("jiumi_settings", Context.MODE_PRIVATE)
@@ -34,7 +36,7 @@ class Access(context: Context) {
      * Runs a package command as root through the chosen way, when it holds root: the Root way, or
      * Shizuku started with root. Null when it does not, or the command could not run.
      */
-    fun asRoot(command: String, timeoutMs: Long): String? = when (_method.value) {
+    internal fun asRoot(command: String, timeoutMs: Long): RootCommandResult? = when (_method.value) {
         AccessMethod.ROOT -> root.asRoot(command, timeoutMs)
         AccessMethod.SHIZUKU -> shizuku.asRoot(command, timeoutMs)
         AccessMethod.WIRELESS, AccessMethod.NETWORK -> null

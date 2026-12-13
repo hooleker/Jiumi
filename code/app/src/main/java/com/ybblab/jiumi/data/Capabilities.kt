@@ -53,7 +53,10 @@ data class CapabilityHolder(
     val ownedNames: List<String> = emptyList(),
     /** The granted ones a switch may turn off: those the system does not hold on to. */
     val changeable: List<String> = granted
-)
+) {
+    /** A fixed grant may remain after the last editable grant has been taken back. */
+    val switchOn get() = holding && (granted.isEmpty() || changeable.isNotEmpty())
+}
 
 /**
  * What the special access lists say, as the monitor read them; each is null when it could not be read,
@@ -124,12 +127,49 @@ data class AccessSnapshot(
 
     /** The permissions of [group] some app asks for, in the order the rules list them. */
     fun requested(group: String): List<String> =
-        packages.values.flatMap { it.requestedPermissions.orEmpty().asList() }.filter { groups[it] == group }.distinct()
+        packages.values.asSequence().flatMap { it.requestedPermissions.orEmpty().asSequence() }
+            .filter { groups[it] == group }.distinct().toList()
 
     fun holders(def: CapabilityDef, permission: String? = null): List<CapabilityHolder>? =
         Capabilities.holders(def, this, permission)
 
-    fun withPackage(info: PackageInfo): AccessSnapshot = copy(packages = packages + (info.packageName to info))
+    /** Apply only explicit readbacks. Never infer ownership from a permission merely being off. */
+    fun withPermissions(key: AppKey, result: JSONObject): AccessSnapshot {
+        val pkg = key.pkg ?: return this
+        val info = packages[pkg] ?: return this
+        val app = info.applicationInfo?.takeIf { it.uid == key.uid } ?: return this
+        val rows = result.optJSONArray("rows") ?: return this
+        val owned = result.optJSONArray("owned") ?: return this
+        val states = buildMap<String, Boolean> {
+            for (i in 0 until rows.length()) {
+                val row = rows.getJSONObject(i)
+                val allowed = row.opt("allowed") as? Boolean ?: continue
+                put(row.getString("name"), allowed)
+            }
+        }
+        val requested = info.requestedPermissions.orEmpty().toList()
+        val grants = Capabilities.granted(info) { true }.toMutableSet()
+        states.forEach { (name, allowed) -> if (allowed) grants.add(name) else grants.remove(name) }
+        val current = Capabilities.packageInfo(ReportedPackage(pkg, key.uid, app.flags, requested, grants))
+        return copy(packages = packages + (pkg to current)).withChange(key) {
+            it.copy(permissions = List(owned.length(), owned::getString).filter { name -> states[name] == false })
+        }
+    }
+
+    /** A single package mode, verified by the monitor after an app-op change. */
+    fun withOp(key: AppKey, op: String, row: JSONObject): AccessSnapshot {
+        val pkg = key.pkg ?: return this
+        if (packages[pkg]?.applicationInfo?.uid != key.uid || row.optString("op") != op) return this
+        val allowed = row.opt("allowed") as? Boolean ?: return this
+        val explicit = row.optString("mode") == "allow"
+        val updated = reported?.let { r ->
+            r.copy(ops = r.ops + (op to r.ops[op].orEmpty().let { if (allowed && explicit) it + pkg else it - pkg }),
+                opsOff = r.opsOff + (op to r.opsOff[op].orEmpty().let { if (allowed) it - pkg else it + pkg }))
+        }
+        return copy(reported = updated).withChange(key) { c ->
+            c.copy(ops = if (allowed || row.optString("lock").isNotEmpty()) c.ops - op else (c.ops + op).distinct())
+        }
+    }
 
     /** [change] applied to the app's entry among the changes, keeping its place; an entry left empty is dropped. */
     fun withChange(key: AppKey, change: (MonitorController.ChangedApp) -> MonitorController.ChangedApp): AccessSnapshot {
@@ -282,8 +322,8 @@ object Capabilities {
                     val locked = reported?.fixedGrants?.get(pkg).orEmpty() +
                         (if (snapshot.expert) emptySet() else reported?.roleGrants?.get(pkg).orEmpty())
                     val changeable = granted.filterNot { it in locked }
-                    CapabilityHolder(key(pkg), granted.isNotEmpty(), owned.isNotEmpty() && granted.isEmpty(), preinstalled(info),
-                        fixed = granted.isNotEmpty() && changeable.isEmpty(), granted = granted, ownedNames = owned,
+                    CapabilityHolder(key(pkg), granted.isNotEmpty(), owned.isNotEmpty() && changeable.isEmpty(), preinstalled(info),
+                        fixed = granted.isNotEmpty() && changeable.isEmpty() && owned.isEmpty(), granted = granted, ownedNames = owned,
                         changeable = changeable)
                 }
             }

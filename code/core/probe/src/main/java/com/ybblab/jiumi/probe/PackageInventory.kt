@@ -14,6 +14,19 @@ internal object PackageInventory {
 
     fun acceptsName(pkg: String) = name.matches(pkg)
 
+    /** Only a complete, well-formed list for the selected user can establish absence. */
+    fun installed(output: String, pkg: String): Boolean? {
+        var platform = false
+        var present = false
+        for (line in output.lineSequence().map(String::trim).filter(String::isNotEmpty)) {
+            val entry = line.substringAfter("package:", "")
+            if (!line.startsWith("package:") || !acceptsName(entry)) return null
+            if (entry == "android") platform = true
+            if (entry == pkg) present = true
+        }
+        return present.takeIf { platform }
+    }
+
     fun packages(
         user: Int,
         dump: PackageDump?,
@@ -42,6 +55,7 @@ internal object PackageInventory {
                 .put("pkg", pkg)
                 .put("uid", uid)
                 .put("system", preinstalled)
+                .put("updatedSystemApp", entry?.flags?.contains("UPDATED_SYSTEM_APP"))
                 .put("installed", present)
                 .put("enabled", state?.enabled)
                 .put("suspended", state?.suspendedByShell == true)

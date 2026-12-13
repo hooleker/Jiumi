@@ -135,10 +135,10 @@ class ShizukuShell(private val context: Context) {
     }
 
     /** Runs [command] as root. Completed commands keep their output for package-state verification. */
-    fun asRoot(command: String, timeoutMs: Long): String? {
+    internal fun asRoot(command: String, timeoutMs: Long): RootCommandResult? {
         val state = refresh()
         if (!state.ready || !state.root) return null
-        return (execute(command, timeoutMs) as? Result.Completed)?.output
+        return (execute(command, timeoutMs) as? Result.Completed)?.let { RootCommandResult(it.exitCode, it.output) }
     }
 
     private fun execute(command: String, timeoutMs: Long): Result {

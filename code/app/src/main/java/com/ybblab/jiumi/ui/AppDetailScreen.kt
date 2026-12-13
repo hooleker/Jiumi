@@ -3,7 +3,12 @@
 
 package com.ybblab.jiumi.ui
 
+import android.content.Intent
+import android.net.Uri
+import android.provider.Settings
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.mutableIntStateOf
@@ -11,6 +16,9 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -20,6 +28,8 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
@@ -47,13 +57,21 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
+import com.ybblab.jiumi.data.RestrictionSnapshot
 import com.ybblab.jiumi.MonitorController
+import com.ybblab.jiumi.access.AccessMethod
 import com.ybblab.jiumi.MonitorController.ManageResult
 import com.ybblab.jiumi.MonitorController.ManageStatus
 import androidx.compose.ui.draw.clip
 import androidx.compose.material3.Surface
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Arrangement
 import kotlinx.coroutines.launch
 import com.ybblab.jiumi.data.Refusal
@@ -110,8 +128,8 @@ internal fun AppDetailScreen(
     onBack: () -> Unit,
     onOpenLog: (LogEntry) -> Unit,
     onOpenAppManagement: () -> Unit,
-    onOpenAccess: (AccessKind) -> Unit,
-    onOpenBackground: () -> Unit = {},
+    onOpenAccess: (AppKey, AccessKind) -> Unit,
+    onOpenBackground: (AppKey) -> Unit = {},
     onOpenProfile: () -> Unit = {},
     onOpenExport: () -> Unit = {}
 ) {
@@ -203,13 +221,32 @@ internal fun AppDetailScreen(
     val filterActive = category != null || timelineFilter != TimelineFilter.ALL || attentionFocus != null
     val days = rememberTimelineDays(timeline?.days.orEmpty(), toggled.value, latestOnly = filterActive)
 
+    // A backup reinstall may get a new UID. Keep history on its original key, controls on the live app.
+    val accessKey = managed?.facts?.takeIf { it.installed }?.let { AppKey(it.uid, it.pkg) } ?: key
     val showAccess = key.pkg != null && key.uid >= 0 && Management.isPackageName(key.pkg) &&
         managed?.refusal?.reason != Refusal.Reason.SELF &&
         managed?.facts?.let { it.installed && it.hasCode == true } == true
-    // Whether it runs now, read from the system while the monitor runs; null when unknown.
-    val background by produceState<org.json.JSONObject?>(null, key, state.running, manageRevision, showAccess) {
-        value = if (state.running && showAccess) controller.background(key) else null
+    // Returning from a control page or Settings may change permissions without a package broadcast.
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    var restrictions by remember(accessKey, showAccess, state.running) { mutableStateOf<RestrictionSnapshot?>(null) }
+    var sheet by rememberSaveable(accessKey) { mutableStateOf<RestrictionMode?>(null) }
+    LaunchedEffect(accessKey, showAccess, state.running, manageRevision, lifecycle) {
+        if (!showAccess || !state.running) return@LaunchedEffect
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            val before = restrictions
+            val next = controller.restrictions(accessKey)
+            // A newer, verified change can finish while this read is in flight.
+            if (restrictions === before) restrictions = next
+        }
     }
+    if (showAccess) sheet?.let { mode ->
+        RestrictionSheet(
+            mode = mode, name = name, key = accessKey, controller = controller,
+            snapshot = restrictions, running = state.running,
+            onUpdate = { restrictions = it }, onDismiss = { sheet = null }
+        )
+    }
+    val background = restrictions?.background
     val runningNow = background?.takeIf { it.optString("lock").isEmpty() && it.has("running") && !it.isNull("running") }
         ?.optBoolean("running")
     // Nothing counted, timed or not, says nothing: no card, rather than a total of none of unknown time.
@@ -335,11 +372,14 @@ internal fun AppDetailScreen(
         managed?.let { m ->
             item(key = "manage") {
                 ManageBar(controller, m, name, monitorRunning = state.running,
+                    allowReset = m.facts?.updatedSystemApp == true && state.method != AccessMethod.ROOT &&
+                        !(state.method == AccessMethod.SHIZUKU && state.shizuku.root),
                     onChanged = { manageRevision++ }, onDiscarded = onBack, onOpenAppManagement = onOpenAppManagement,
                     // Shown whatever the app is doing, so the buttons stay put; the state is said below them.
+                    onReviewRestrictions = { sheet = RestrictionMode.REVIEW },
                     canForceStop = showAccess && m.refusal == null && m.facts?.installed == true,
                     running = runningNow, runningKnown = state.running,
-                    forceStop = { controller.background(key, "forceStop")?.let { !it.optBoolean("failed") && it.optString("lock").isEmpty() } == true })
+                    forceStop = { controller.background(accessKey, "forceStop")?.let { !it.optBoolean("failed") && it.optString("lock").isEmpty() } == true })
             }
         }
         if (showAccess) {
@@ -347,19 +387,30 @@ internal fun AppDetailScreen(
                 Spacer(Modifier.height(16.dp))
                 Card {
                     ListRow(stringResource(R.string.access_permissions), leading = { IconTile(JiumiIcons.Lock) },
-                        onClick = { onOpenAccess(AccessKind.PERMISSIONS) }) { Chevron() }
+                        onClick = { onOpenAccess(accessKey, AccessKind.PERMISSIONS) }) {
+                        RestrictionSummary(restrictions, RestrictionGroup.PERMISSIONS)
+                    }
                     InsetDivider()
                     ListRow(stringResource(R.string.access_network), leading = { IconTile(JiumiIcons.Network) },
-                        onClick = { onOpenAccess(AccessKind.NETWORK) }) { Chevron() }
+                        onClick = { onOpenAccess(accessKey, AccessKind.NETWORK) }) {
+                        RestrictionSummary(restrictions, RestrictionGroup.NETWORK)
+                    }
                     InsetDivider()
                     ListRow(stringResource(R.string.background_title), leading = { IconTile(JiumiIcons.Snowflake) },
-                        onClick = onOpenBackground) { Chevron() }
+                        onClick = { onOpenBackground(accessKey) }) {
+                        RestrictionSummary(restrictions, RestrictionGroup.BACKGROUND)
+                    }
                     InsetDivider()
                     ListRow(stringResource(R.string.profile_title), leading = { IconTile(JiumiIcons.FileText) },
                         onClick = onOpenProfile) { Chevron() }
                     InsetDivider()
                     ListRow(stringResource(R.string.export_app), leading = { IconTile(JiumiIcons.Download) },
                         onClick = onOpenExport) { Chevron() }
+                }
+                if (!restrictions?.restorable.isNullOrEmpty()) {
+                    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                        ActionText(stringResource(R.string.restriction_restore)) { sheet = RestrictionMode.RESTORE }
+                    }
                 }
             }
         }
@@ -492,15 +543,6 @@ internal fun AppDetailScreen(
                             category = id
                             timelineFilter = TimelineFilter.ALL
                             view = AppMonitorView.TIMELINE
-                        },
-                        onOpenLaunches = {
-                            categoryScrollIndex = list.firstVisibleItemIndex
-                            categoryScrollOffset = list.firstVisibleItemScrollOffset
-                            holdScrollForSwitch(tabsIndex, 0)
-                            attentionFilter = null
-                            category = null
-                            timelineFilter = TimelineFilter.LAUNCH
-                            view = AppMonitorView.TIMELINE
                         })
                 }
             }
@@ -522,32 +564,50 @@ internal fun AppDetailScreen(
  * app left alone says why instead.
  */
 @Composable
-private fun ManageBar(controller: MonitorController, m: MonitorController.Managed, name: String, monitorRunning: Boolean,
+private fun ManageBar(controller: MonitorController, m: MonitorController.Managed, name: String, monitorRunning: Boolean, allowReset: Boolean,
                       onChanged: () -> Unit, onDiscarded: () -> Unit, onOpenAppManagement: () -> Unit,
+                      onReviewRestrictions: () -> Unit,
                       canForceStop: Boolean = false, forceStop: suspend () -> Boolean = { false },
                       running: Boolean? = null, runningKnown: Boolean = false) {
     var askStop by rememberSaveable(m.pkg) { mutableStateOf(false) }
     var stopFailed by rememberSaveable(m.pkg) { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     var asking by rememberSaveable(m.pkg) { mutableStateOf<String?>(null) }
+    var attempted by rememberSaveable(m.pkg) { mutableStateOf<String?>(null) }
     var outcome by rememberSaveable(m.pkg, stateSaver = manageResultSaver) { mutableStateOf<ManageResult?>(null) }
     var working by remember(m.pkg) { mutableStateOf(false) }
     // The buttons always answer; a monitor that is not running is started on the way.
-    val run = { action: ManageAction ->
+    fun execute(action: ManageAction, keepData: Boolean = true, resetUpdates: Boolean = false) {
         asking = null
         working = true
+        attempted = action.id
         outcome = null
         scope.launch {
             try {
-                outcome = controller.manage(m.pkg, action)
+                outcome = controller.manage(m.pkg, action, m.facts?.uid, keepData = keepData, resetUpdates = resetUpdates)
                 onChanged()
             } finally {
                 working = false
             }
         }
-        Unit
     }
-    // A deleted app's backup can also be thrown away.
+    val refused = outcome?.status in setOf(ManageStatus.PERMISSION_DENIED, ManageStatus.NOT_APPLIED, ManageStatus.VENDOR_BLOCKED)
+    val removalRefused = refused && attempted == ManageAction.REMOVE.id && ManageAction.REMOVE in m.actions
+    val disableRequested = attempted == ManageAction.DISABLE.id
+    val disableRefused = refused && disableRequested && ManageAction.DISABLE in m.actions
+    val offerRestrictions = canForceStop && (refused || outcome?.status == ManageStatus.POLICY_BLOCKED ||
+        outcome?.status == ManageStatus.RESET_ONLY) &&
+        (disableRequested || attempted == ManageAction.REMOVE.id || attempted == ManageAction.UNINSTALL.id)
+    val offerSuspension = (removalRefused || disableRefused) && Management.maySuspend(m.facts, m.actions)
+    val systemDetails = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        // Settings does not report whether the package changed. Refresh even without a broadcast.
+        if (!disableRequested) outcome = null
+        controller.invalidateAppInventory()
+        onChanged()
+    }
+    LaunchedEffect(m.facts?.disabled, disableRequested) {
+        if (disableRequested && m.facts?.disabled == true && refused) outcome = null
+    }
     val discard = m.backup != null && m.facts == null
     val actions = if (m.removable) m.actions + ManageAction.REMOVE else m.actions
     Column(Modifier.padding(top = 20.dp)) {
@@ -559,7 +619,7 @@ private fun ManageBar(controller: MonitorController, m: MonitorController.Manage
                     val label = if (action == ManageAction.REMOVE) R.string.manage_action_uninstall else actionLabel(action)
                     ManageButton(stringResource(label), actionIcon(action), actionTone(action), enabled = !working,
                         Modifier.weight(1f)) {
-                        if (Management.isUndo(action)) run(action) else asking = action.id
+                        if (Management.isUndo(action)) execute(action) else asking = action.id
                     }
                 }
                 if (discard) ManageButton(stringResource(R.string.manage_action_discard), JiumiIcons.Trash, Tone.DANGER,
@@ -569,17 +629,34 @@ private fun ManageBar(controller: MonitorController, m: MonitorController.Manage
             }
         }
         val status = outcome?.status
+        val suspension = attempted == ManageAction.SUSPEND.id || attempted == ManageAction.UNSUSPEND.id
         val explanation = when (status) {
+            ManageStatus.BACKUP_FAILED -> R.string.manage_backup_failed
+            ManageStatus.POLICY_BLOCKED -> R.string.manage_policy_blocked
+            ManageStatus.VENDOR_BLOCKED -> when {
+                offerRestrictions -> R.string.restriction_protected
+                disableRequested -> R.string.manage_disable_protected
+                else -> R.string.manage_vendor_blocked
+            }
+            ManageStatus.RESET_ONLY -> R.string.manage_reset_only
             ManageStatus.NO_MONITOR -> R.string.manage_monitor_failed
             ManageStatus.PERMISSION_DENIED ->
                 if (outcome?.asRoot == true) R.string.manage_permission_denied_root else R.string.manage_permission_denied
-            ManageStatus.NOT_APPLIED -> if (outcome?.asRoot == true) R.string.manage_not_applied_root else R.string.manage_not_applied
+            ManageStatus.NOT_APPLIED -> when {
+                suspension -> R.string.manage_suspension_failed
+                m.facts?.preinstalled == true && attempted == ManageAction.DISABLE.id -> R.string.manage_preinstalled_disable_failed
+                removalRefused -> R.string.manage_preinstalled_remove_failed
+                else -> if (outcome?.asRoot == true) R.string.manage_not_applied_root else R.string.manage_not_applied
+            }
             ManageStatus.UNVERIFIED -> R.string.manage_unverified_explanation
             ManageStatus.FAILED -> R.string.manage_failed_explanation
             else -> null
         }
         val failureTitle = when {
             status == ManageStatus.UNVERIFIED -> R.string.manage_unverified
+            offerRestrictions && status == ManageStatus.VENDOR_BLOCKED ->
+                if (disableRequested) R.string.restriction_disable_blocked else R.string.restriction_remove_blocked
+            disableRefused -> R.string.manage_disable_failed
             explanation != null -> R.string.manage_failed
             else -> null
         }
@@ -613,7 +690,26 @@ private fun ManageBar(controller: MonitorController, m: MonitorController.Manage
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(start = 4.dp, top = if (actions.isNotEmpty() || discard) 8.dp else 0.dp))
         }
-        failureTitle?.let { ManageNotice(it, explanation, warning = true) }
+        val showSettings = disableRefused || removalRefused ||
+            refused && attempted == ManageAction.UNINSTALL.id && ManageAction.UNINSTALL in m.actions && m.backup != null
+        failureTitle?.let { title ->
+            ManageNotice(title, explanation, warning = true, detail = outcome?.detail,
+                onDismiss = if (offerRestrictions) ({ outcome = null }) else null) { expanded ->
+                if (offerRestrictions) {
+                    NoticeAction(R.string.restriction_review, enabled = !working, onClick = onReviewRestrictions)
+                }
+                val showAlternatives = !offerRestrictions || expanded
+                if (showAlternatives && showSettings) {
+                    NoticeAction(R.string.manage_open_system_details, enabled = !working) {
+                        val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", m.pkg, null))
+                        runCatching { systemDetails.launch(intent) }.onFailure { outcome = ManageResult(ManageStatus.FAILED) }
+                    }
+                }
+                if (showAlternatives && offerSuspension) {
+                    NoticeAction(R.string.manage_try_suspend, enabled = !working) { asking = ManageAction.SUSPEND.id }
+                }
+            }
+        }
         if (stopFailed) ManageNotice(R.string.manage_failed, R.string.background_failed, warning = true)
         val process = when (status) {
             ManageStatus.DISABLED, ManageStatus.REMOVED -> when (outcome?.running) {
@@ -681,8 +777,9 @@ private fun ManageBar(controller: MonitorController, m: MonitorController.Manage
                     warningIcon = true,
                     confirmWeight = FontWeight.Normal
                 )
-                action in m.actions -> ConfirmManage(action, name, m.pkg, m.risk,
-                    onConfirm = { run(action) }, onDismiss = { asking = null })
+                action in m.actions || action == ManageAction.SUSPEND && offerSuspension -> ConfirmManage(
+                    action, name, m.pkg, m.risk, allowReset,
+                    onConfirm = { keep, reset -> execute(action, keep, reset) }, onDismiss = { asking = null })
                 else -> Unit
             }
         }
@@ -690,29 +787,77 @@ private fun ManageBar(controller: MonitorController, m: MonitorController.Manage
 }
 
 @Composable
-private fun ManageNotice(title: Int, explanation: Int?, process: Int? = null, warning: Boolean = false) {
+private fun NoticeAction(label: Int, enabled: Boolean = true, onClick: () -> Unit) {
+    TextButton(onClick = onClick, enabled = enabled, contentPadding = PaddingValues(0.dp)) {
+        Text(stringResource(label), style = MaterialTheme.typography.labelLarge)
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ManageNotice(
+    title: Int, explanation: Int?, process: Int? = null, warning: Boolean = false,
+    detail: String? = null, onDismiss: (() -> Unit)? = null, actions: @Composable (Boolean) -> Unit = {}
+) {
     Spacer(Modifier.height(8.dp))
     Card {
-        ListRow(stringResource(title), leading = { IconTile(if (warning) JiumiIcons.Warning else JiumiIcons.Info) }, extra = {
-            explanation?.let {
-                Text(stringResource(it), style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 2.dp))
+        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp), verticalAlignment = Alignment.Top) {
+            Icon(if (warning) JiumiIcons.Warning else JiumiIcons.Info, null,
+                tint = if (warning) StatusWarning else MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(20.dp))
+            Spacer(Modifier.width(10.dp))
+            Column(Modifier.weight(1f)) {
+                var expanded by remember(title, detail) { mutableStateOf(false) }
+                val showDetail = !detail.isNullOrBlank()
+                val header = if (showDetail) Modifier.clickable(
+                    role = Role.Button,
+                    onClickLabel = stringResource(if (expanded) R.string.manage_hide_detail else R.string.manage_show_detail)
+                ) { expanded = !expanded } else Modifier
+                Column(header.fillMaxWidth()) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(stringResource(title), style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
+                        if (showDetail) {
+                            Icon(if (expanded) JiumiIcons.ChevronDown else JiumiIcons.ChevronRight,
+                                contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(18.dp))
+                        }
+                    }
+                    explanation?.let {
+                        Text(stringResource(it), style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 4.dp))
+                    }
+                }
+                if (expanded && !detail.isNullOrBlank()) SelectionContainer {
+                    Text(detail, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 8.dp),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                process?.let {
+                    Text(stringResource(it), style = MaterialTheme.typography.bodySmall,
+                        color = if (warning) StatusWarning else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(top = 2.dp))
+                }
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(20.dp)) { actions(expanded || !showDetail) }
             }
-            process?.let {
-                Text(stringResource(it), style = MaterialTheme.typography.bodySmall,
-                    color = if (warning) StatusWarning else MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(top = 2.dp))
+            if (onDismiss != null) {
+                IconButton(onClick = onDismiss) {
+                    Icon(JiumiIcons.Close, contentDescription = stringResource(R.string.action_close),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(18.dp))
+                }
             }
-        })
+        }
     }
 }
 
 private val manageResultSaver = listSaver<ManageResult?, String>(
     save = { result ->
-        if (result == null) emptyList() else listOf(result.status.name, result.running?.toString().orEmpty())
+        if (result == null) emptyList() else listOf(
+            result.status.name, result.running?.toString().orEmpty(), result.asRoot.toString(), result.detail.orEmpty()
+        )
     },
     restore = { parts ->
-        ManageResult(ManageStatus.valueOf(parts.first()), parts.last().toBooleanStrictOrNull())
+        ManageResult(ManageStatus.valueOf(parts.first()), parts[1].toBooleanStrictOrNull(), parts[2].toBoolean(),
+            detail = parts.getOrNull(3)?.takeIf { it.isNotBlank() })
     }
 )
 
@@ -732,7 +877,7 @@ private fun actionTone(action: ManageAction) = when (action) {
 private fun actionIcon(action: ManageAction) = when (action) {
     ManageAction.ENABLE, ManageAction.UNSUSPEND -> JiumiIcons.Play
     ManageAction.RESTORE, ManageAction.REINSTALL -> JiumiIcons.Undo
-    ManageAction.DISABLE -> JiumiIcons.Ban
+    ManageAction.DISABLE, ManageAction.SUSPEND -> JiumiIcons.Ban
     ManageAction.UNINSTALL, ManageAction.REMOVE -> JiumiIcons.Trash
 }
 
@@ -773,40 +918,59 @@ private fun ConfirmDiscard(name: String, onConfirm: () -> Unit, onDismiss: () ->
  * the phone leans on ([risk]) says so first, and nothing goes ahead until the risk is acknowledged.
  */
 @Composable
-private fun ConfirmManage(action: ManageAction, name: String, pkg: String, risk: Risk?, onConfirm: () -> Unit, onDismiss: () -> Unit) {
+private fun ConfirmManage(
+    action: ManageAction, name: String, pkg: String, risk: Risk?, allowReset: Boolean,
+    onConfirm: (keepData: Boolean, resetUpdates: Boolean) -> Unit, onDismiss: () -> Unit
+) {
+    var keepData by remember(pkg, action) { mutableStateOf(true) }
+    var resetUpdates by remember(pkg, action, allowReset) { mutableStateOf(false) }
+    var confirmLoss by remember(pkg, action, allowReset) { mutableStateOf(false) }
+    val reset = action == ManageAction.REMOVE && allowReset && resetUpdates
+    val keep = keepData && !reset
     var typed by rememberSaveable(pkg, action) { mutableStateOf("") }
     var acknowledged by rememberSaveable(pkg, action) { mutableStateOf(false) }
     val (title, body) = when (action) {
+        ManageAction.SUSPEND -> R.string.confirm_suspend_title to R.string.confirm_suspend_body
         ManageAction.UNINSTALL -> R.string.confirm_uninstall_title to R.string.confirm_uninstall_body
         ManageAction.REMOVE -> R.string.confirm_remove_title to R.string.confirm_remove_body
         else -> R.string.confirm_disable_title to R.string.confirm_disable_body
     }
     val typedOut = (action != ManageAction.UNINSTALL || typed.trim() == pkg) && (risk == null || acknowledged)
+    if (confirmLoss && !keep && typedOut) {
+        ConfirmDialog(
+            title = stringResource(if (reset) R.string.confirm_reset_title else R.string.confirm_data_loss_title, name),
+            text = {
+                Text(stringResource(if (reset) R.string.confirm_reset_body else R.string.confirm_data_loss_body, pkg),
+                    modifier = Modifier.verticalScroll(rememberScrollState()))
+            },
+            confirmLabel = stringResource(if (reset) R.string.confirm_reset_action else R.string.confirm_delete_action),
+            onConfirm = { onConfirm(false, reset) },
+            onDismiss = { confirmLoss = false },
+            warningIcon = true,
+            confirmColor = MaterialTheme.colorScheme.error
+        )
+        return
+    }
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = MaterialTheme.colorScheme.surface,
         title = { Text(stringResource(title, name), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold) },
         text = {
-            Column {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
                 if (risk != null) RiskWarning(risk, Modifier.padding(bottom = 12.dp))
                 Text(stringResource(body), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                if (risk != null) {
-                    Row(
-                        Modifier.fillMaxWidth().padding(top = 10.dp).clip(com.ybblab.jiumi.ui.theme.AppShapes.Control)
-                            .clickable { acknowledged = !acknowledged }.padding(vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        androidx.compose.material3.Checkbox(
-                            checked = acknowledged, onCheckedChange = { acknowledged = it },
-                            colors = androidx.compose.material3.CheckboxDefaults.colors(
-                                checkedColor = MaterialTheme.colorScheme.onSurface,
-                                checkmarkColor = MaterialTheme.colorScheme.surface,
-                                uncheckedColor = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        )
-                        Text(stringResource(R.string.risk_acknowledge), style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurface)
+                if (action == ManageAction.REMOVE) {
+                    ManagementOption(R.string.confirm_keep_data, keep, enabled = !reset) { keepData = it }
+                    if (allowReset) {
+                        ManagementOption(R.string.confirm_reset_updates, reset) { resetUpdates = it }
                     }
+                    if (!keep) {
+                        Text(stringResource(if (reset) R.string.confirm_reset_warning else R.string.confirm_delete_warning),
+                            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                    }
+                }
+                if (risk != null) {
+                    ManagementOption(R.string.risk_acknowledge, acknowledged) { acknowledged = it }
                 }
                 if (action == ManageAction.UNINSTALL) {
                     Text(pkg, style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
@@ -821,8 +985,8 @@ private fun ConfirmManage(action: ManageAction, name: String, pkg: String, risk:
             }
         },
         confirmButton = {
-            TextButton(onClick = onConfirm, enabled = typedOut) {
-                Text(stringResource(actionLabel(action)), fontWeight = FontWeight.SemiBold,
+            TextButton(onClick = { if (keep) onConfirm(true, false) else confirmLoss = true }, enabled = typedOut) {
+                Text(stringResource(if (keep) actionLabel(action) else R.string.confirm_remove_continue), fontWeight = FontWeight.SemiBold,
                     color = when {
                         !typedOut -> MaterialTheme.colorScheme.onSurfaceVariant
                         action == ManageAction.DISABLE -> MaterialTheme.colorScheme.onSurface
@@ -836,6 +1000,20 @@ private fun ConfirmManage(action: ManageAction, name: String, pkg: String, risk:
             }
         }
     )
+}
+
+@Composable
+private fun ManagementOption(label: Int, checked: Boolean, enabled: Boolean = true, onChange: (Boolean) -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(com.ybblab.jiumi.ui.theme.AppShapes.Control)
+            .toggleable(checked, enabled = enabled, role = Role.Checkbox, onValueChange = onChange)
+            .padding(vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        androidx.compose.material3.Checkbox(checked = checked, onCheckedChange = null, enabled = enabled)
+        Text(stringResource(label), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurface,
+            modifier = Modifier.padding(start = 10.dp).alpha(if (enabled) 1f else 0.5f))
+    }
 }
 
 /** An amber panel: what the phone may lose if this app is turned off or removed. */

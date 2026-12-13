@@ -3,6 +3,8 @@
 
 package com.ybblab.jiumi.probe;
 
+import android.os.ParcelFileDescriptor;
+
 /** Shell-identity monitor. Every method except protocolVersion accepts only the owning app. */
 interface IProbeService {
     int protocolVersion();
@@ -38,7 +40,9 @@ interface IProbeService {
     boolean finishRecording();
     void shutdown();
     /**
-     * Changes a package for the calling user: action "disable", "enable", "unsuspend", "uninstall"
+     * Only remove accepts resetUpdates (device-wide rollback before per-user removal, requires keepData=false).
+     * RESET_ONLY indicates a verified rollback with the app still installed. VENDOR_BLOCKED requires explicit evidence.
+     * Changes a package for the calling user: action "disable", "enable", "suspend", "unsuspend", "uninstall"
      * (removes it and its data for this user; other users keep theirs), "remove" (a preinstalled app, for this user only), "restore"
      * (brings a removed preinstalled app back) or "reinstall" (installs the APKs the app backed up
      * under its external files, backups/<packageName>/). Returns JSON {"ok":bool,"output":text}.
@@ -47,7 +51,11 @@ interface IProbeService {
      * "running", when available after a verified disable or removal, reports the observed process state.
      * For disable and enable, "path" lists the attempted shell command and, when used, framework Binder.
      */
-    String managePackage(String action, String packageName);
+    String managePackage(String action, String packageName, long backedUpVersion, boolean keepData, boolean resetUpdates);
+    /** Installation identity and base/split sizes of a third-party app owned by the calling user. */
+    String packageApks(String packageName, int uid);
+    /** A read-only stream for one APK from the same installation. No paths supplied by the caller. */
+    ParcelFileDescriptor openPackageApk(String packageName, int uid, int index, String token);
     /**
      * Every package for the calling user as the shell sees it, which some phones hide from apps.
      * JSON with packages, packagesComplete, and modules when the APEX list could be read.
@@ -62,7 +70,7 @@ interface IProbeService {
     /**
      * Reads or changes a single installed app’s access. Returns verified state and operation results.
      * [expert] lets through changes that reach past the one app; the result names each in "warn".
-     * For "deny" and "allow", [permission] may name several permissions, comma-separated.
+     * Permission changes, including "denyAll" and "restoreAll", require the exact comma-separated names shown to the user.
      */
     String appAccess(String packageName, int uid, String action, String permission, boolean expert);
     /** JSON array of the app's recorded network restrictions for the calling user. */
