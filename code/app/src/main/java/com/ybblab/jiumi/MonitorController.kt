@@ -258,6 +258,7 @@ class MonitorController(
         locationProviderOf = { pkg -> pkg != null && pkg in locationProviders }
     )
     private val syncLock = Mutex()
+    private val historyLock = Mutex()
     /** What went wrong in reaching the monitor, for a problem report; exported with the record. */
     private val monitorLog = com.ybblab.jiumi.adb.PairingLog(java.io.File(context.filesDir, "logs/$MONITOR_LOG"))
     @Volatile private var lastNote: String? = null
@@ -596,6 +597,9 @@ class MonitorController(
             if (resetUpdates && (keepData || action != ManageAction.REMOVE || m.facts?.updatedSystemApp != true)) {
                 return@withLock failed
             }
+            if (action == ManageAction.REINSTALL && !backups.verifyForReinstall(pkg, context)) {
+                return@withLock failed
+            }
             val version = if (action == ManageAction.UNINSTALL) {
                 val uid = m.facts?.uid ?: return@withLock failed
                 val pm = context.packageManager
@@ -812,12 +816,126 @@ class MonitorController(
                 org.json.JSONObject(service.appAccess(pkg, key.uid, action, permission, local.value.expertMode))
             }.orTimeout()
         }
-        val result = runCatching { JSONObject(service.appAccess(pkg, key.uid, action, permission, local.value.expertMode)) }.getOrNull()
+        var result = runCatching { JSONObject(service.appAccess(pkg, key.uid, action, permission, local.value.expertMode)) }.getOrNull()
+        if (result != null && action in PERMISSION_WRITES && result.optString("lock").isEmpty()) {
+            result = retryPermissionsAsRoot(service, pkg, key.uid, action, permission, result) ?: result
+        } else if (result != null && action in OP_WRITES && result.optString("lock").isEmpty()) {
+            result = retryOpAsRoot(service, pkg, key.uid, action, permission, result) ?: result
+        }
         if (result != null && result.optString("lock").isEmpty()) {
             if (result.has("rows")) editAccess { it.withPermissions(key, result) }
             result.optJSONArray("ops")?.optJSONObject(0)?.let { row -> editAccess { it.withOp(key, permission, row) } }
         }
         result
+    }
+
+    private fun rootSelectedForFallback(): Boolean {
+        val method = access.method.value
+        return method == AccessMethod.ROOT || (method == AccessMethod.SHIZUKU && access.shizuku.refresh().root)
+    }
+
+    /**
+     * Some Android 15 OEM ROMs refuse `cmd appops set` from uid 2000 (shell) unless an OEM
+     * developer security switch is on. When the selected access method holds root, retry a failed
+     * eligible op change as root, then let the monitor read back and update its ledger.
+     */
+    private fun retryOpAsRoot(
+        service: com.ybblab.jiumi.probe.IProbeService,
+        pkg: String,
+        uid: Int,
+        action: String,
+        op: String,
+        shellResult: JSONObject
+    ): JSONObject? {
+        val failedArray = shellResult.optJSONArray("failed") ?: return null
+        if (failedArray.length() == 0 || !rootSelectedForFallback()) return null
+        val allow = action == "opAllow"
+        // Never trust the monitor to invert the requested direction: opDeny always sets "ignore",
+        // and opAllow may only restore to a non-denied mode.
+        val desiredMode = if (allow) {
+            shellResult.optString("desiredMode").takeIf { it in ROOT_OP_ALLOW_MODES } ?: return null
+        } else {
+            "ignore"
+        }
+        val previousMode = shellResult.optString("previousMode")
+        if (!allow && previousMode !in ROOT_OP_MODES) return null
+        val user = Process.myUid() / PER_USER_RANGE
+        val command = buildRootOpCommand(user, pkg, op, desiredMode) ?: return null
+        val completed = access.asRoot(command, ROOT_COMMAND_MS) ?: return null
+        val confirmPayload = if (allow) op else "$op:$previousMode"
+        val confirmed = runCatching {
+            JSONObject(service.appAccess(pkg, uid, if (allow) "confirmOpAllow" else "confirmOpDeny",
+                confirmPayload, local.value.expertMode))
+        }.getOrNull() ?: return null
+        if (confirmed.optString("lock").isNotEmpty()) return null
+        if ((confirmed.optJSONArray("failed")?.length() ?: 0) > 0 &&
+            com.ybblab.jiumi.probe.PackageChangeFailure.fromCommandOutput(completed.output) ==
+                com.ybblab.jiumi.probe.PackageChangeFailure.PERMISSION_DENIED) {
+            confirmed.put("denied", true)
+        }
+        return confirmed
+    }
+
+    /**
+     * Some Android 15 OEM ROMs refuse `cmd package grant/revoke` from uid 2000 (shell) unless an
+     * OEM developer security switch is on. When the selected access method holds root, retry only
+     * the failed editable permissions as root, then let the monitor read back and update its ledger.
+     */
+    private fun retryPermissionsAsRoot(
+        service: com.ybblab.jiumi.probe.IProbeService,
+        pkg: String,
+        uid: Int,
+        action: String,
+        requestedPermission: String,
+        shellResult: JSONObject
+    ): JSONObject? {
+        val failedArray = shellResult.optJSONArray("failed") ?: return null
+        if (failedArray.length() == 0 || !rootSelectedForFallback()) return null
+        val allow = action == "allow" || action == "restoreAll"
+        val requestedSet = if (action == "allow" || action == "deny") {
+            requestedPermission.split(',').filter(String::isNotEmpty).toSet().takeIf { it.isNotEmpty() } ?: return null
+        } else null
+        val failedSet = (0 until failedArray.length()).mapTo(LinkedHashSet()) { failedArray.getString(it) }
+        val ownedArray = shellResult.optJSONArray("owned")
+        val ownedSet = if (ownedArray == null) emptySet() else (0 until ownedArray.length()).mapTo(HashSet()) { ownedArray.getString(it) }
+        val rows = shellResult.optJSONArray("rows") ?: return null
+        val retryTargets = ArrayList<String>()
+        for (i in 0 until rows.length()) {
+            val row = rows.getJSONObject(i)
+            val name = row.optString("name")
+            if (name in failedSet && (requestedSet == null || name in requestedSet) &&
+                row.optBoolean("editable") && row.opt("allowed") != allow &&
+                (action != "restoreAll" || name in ownedSet)) {
+                retryTargets += name
+            }
+        }
+        if (retryTargets.isEmpty()) return null
+        val ordered = com.ybblab.jiumi.probe.orderPermissions(retryTargets, allow)
+        val user = Process.myUid() / PER_USER_RANGE
+        val command = buildRootPermissionCommand(user, pkg, ordered, allow) ?: return null
+        val completed = access.asRoot(command, ROOT_COMMAND_MS) ?: return null
+        val succeeded = parseRootPermissionCompletions(completed.output, ordered)
+        val confirmed = runCatching {
+            JSONObject(service.appAccess(pkg, uid, if (allow) "confirmAllow" else "confirmDeny",
+                succeeded.joinToString(","), local.value.expertMode))
+        }.getOrNull() ?: return null
+        if (confirmed.optString("lock").isNotEmpty()) return null
+        val afterRows = confirmed.optJSONArray("rows") ?: return null
+        val afterAllowed = HashMap<String, Boolean?>()
+        for (i in 0 until afterRows.length()) {
+            val row = afterRows.getJSONObject(i)
+            afterAllowed[row.optString("name")] = row.opt("allowed") as? Boolean
+        }
+        val remainingFailed = failedSet.filter { afterAllowed[it] != allow }
+        val fixedByRoot = retryTargets.count { afterAllowed[it] == allow }
+        confirmed.put("failed", org.json.JSONArray(remainingFailed))
+        confirmed.put("changed", shellResult.optInt("changed") + fixedByRoot)
+        if (remainingFailed.isNotEmpty() &&
+            com.ybblab.jiumi.probe.PackageChangeFailure.fromCommandOutput(completed.output) ==
+                com.ybblab.jiumi.probe.PackageChangeFailure.PERMISSION_DENIED) {
+            confirmed.put("denied", true)
+        }
+        return confirmed
     }
 
     /**
@@ -857,7 +975,7 @@ class MonitorController(
 
     /** What [pkg] is, as Android describes it; null when it is not installed. See [com.ybblab.jiumi.data.AppProfile]. */
     suspend fun profile(pkg: String): com.ybblab.jiumi.data.AppProfile? = withContext(Dispatchers.IO) {
-        com.ybblab.jiumi.data.AppProfile.read(context.packageManager, pkg)
+        com.ybblab.jiumi.data.AppProfile.read(context, pkg)
     }
 
     /** Which apps hold each special access, as the monitor reads it; null when it is not running. See IProbeService.capabilities. */
@@ -938,12 +1056,12 @@ class MonitorController(
             runCatching { JSONObject(it.appAccess(pkg, key.uid, action, argument, local.value.expertMode)) }.getOrNull()
         }
         if (change.permissions.isNotEmpty()) {
-            val result = call("restoreAll", change.permissions.joinToString(","))
+            val result = if (service != null) appAccess(key, "restoreAll", change.permissions.joinToString(",")) else null
             if (result == null || (result.optJSONArray("failed")?.length() ?: 0) > 0 || result.optString("lock").isNotEmpty()) failed += "permissions"
         }
         change.ops.forEach { op ->
-            val result = call("opAllow", op)
-            if (result == null || (result.optJSONArray("failed")?.length() ?: 0) > 0) failed += "op:$op"
+            val result = if (service != null) appAccess(key, "opAllow", op) else null
+            if (result == null || (result.optJSONArray("failed")?.length() ?: 0) > 0 || result.optString("lock").isNotEmpty()) failed += "op:$op"
         }
         if (change.bucket && call("bucketRestore")?.optBoolean("failed") != false) failed += "bucket"
         if (change.battery && call("batteryRestore")?.optBoolean("failed") != false) failed += "battery"
@@ -982,11 +1100,12 @@ class MonitorController(
                 if (!force && source == lastAccessSource && requestedAt - accessReadAt < ACCESS_FRESH_MS) return@withLock
                 // A change made while reading would be lost to an older read: read once more then.
                 repeat(2) {
+                    val previous = _access.value
                     val edits = synchronized(_access) { accessEdits }
-                    val snapshot = kotlinx.coroutines.coroutineScope {
+                    val (snapshot, complete) = kotlinx.coroutines.coroutineScope {
                         val reported = async { capabilities(com.ybblab.jiumi.data.Capabilities.ops) }
                         val shell = keptShellPackages().ifEmpty { freshShellPackages().orEmpty() }
-                        val packages = async { accessPackages(shell) }
+                        val packages = async { accessPackages(shell, previous?.packages.orEmpty()) }
                         val changes = async { changedApps() }
                         val launchable = async {
                             runCatching {
@@ -997,14 +1116,21 @@ class MonitorController(
                                 // The phone may hide the launcher's apps from this app as well; the monitor sees them.
                                 shell.filter { it.launcher == true }.map { it.pkg }
                         }
-                        com.ybblab.jiumi.data.AccessSnapshot(packages.await().associateBy { it.packageName },
-                            accessGroups, reported.await()?.let(com.ybblab.jiumi.data.ReportedAccess::parse), changes.await(),
+                        val (pkgList, packagesComplete) = packages.await()
+                        val freshReported = reported.await()?.let(com.ybblab.jiumi.data.ReportedAccess::parse)
+                        // Keep the previous special-access report only on a transient timeout while connected.
+                        val effectiveReported = freshReported ?: if (source.service != null) previous?.reported else null
+                        val currentChanges = changes.await()
+                        val next = com.ybblab.jiumi.data.AccessSnapshot(pkgList.associateBy { it.packageName },
+                            accessGroups, effectiveReported, currentChanges,
                             launchable.await(), local.value.expertMode)
+                        val isFresh = packagesComplete && (source.service == null || freshReported != null && currentChanges.complete)
+                        next to isFresh
                     }
                     synchronized(_access) {
                         if (accessEdits == edits) {
                             _access.value = snapshot
-                            lastAccessSource = source.takeIf { it.service == null || snapshot.reported != null && snapshot.changes.complete }
+                            lastAccessSource = source.takeIf { complete }
                             accessReadAt = SystemClock.elapsedRealtime()
                             return@withLock
                         }
@@ -1017,30 +1143,46 @@ class MonitorController(
     /**
      * The installed apps with their permissions, for the access pages. Some phones hide most apps from
      * this app unless it holds their own app-list permission; those the monitor lists in [shell] are
-     * read through the monitor, else one by one, so none goes uncounted.
+     * read through the monitor, else one by one, so none goes uncounted. Previously loaded hidden
+     * packages are retained if the monitor drops or a batch read times out.
      */
-    private suspend fun accessPackages(shell: List<com.ybblab.jiumi.data.ShellPackage>): List<PackageInfo> {
+    private suspend fun accessPackages(
+        shell: List<com.ybblab.jiumi.data.ShellPackage>,
+        previous: Map<String, PackageInfo>
+    ): Pair<List<PackageInfo>, Boolean> {
         val visible = com.ybblab.jiumi.data.Capabilities.installed(context)
         val hidden = com.ybblab.jiumi.data.Capabilities.hidden(visible.mapTo(HashSet()) { it.packageName }, shell, context.packageName)
-        if (hidden.isEmpty()) return visible
+        if (hidden.isEmpty()) {
+            return com.ybblab.jiumi.data.Capabilities.mergeAccessPackages(
+                visible, shell, emptyList(), emptyList(), previous, context.packageName
+            ) { com.ybblab.jiumi.data.Capabilities.counted(context, it) }
+        }
         val reported = reportedPackages(hidden)
         val read = reported.mapTo(HashSet()) { it.packageName }
         val direct = hidden.filterNot { it in read }.mapNotNull { pkg ->
             runCatching { context.packageManager.getPackageInfo(pkg, PackageManager.GET_PERMISSIONS) }.getOrNull()
         }
-        android.util.Log.i(TAG, "access packages: ${visible.size} visible, ${hidden.size} hidden, ${reported.size} from the monitor, ${direct.size} direct")
-        return visible + (reported + direct).filter { com.ybblab.jiumi.data.Capabilities.counted(context, it) }
+        val (merged, complete) = com.ybblab.jiumi.data.Capabilities.mergeAccessPackages(
+            visible, shell, reported, direct, previous, context.packageName
+        ) { com.ybblab.jiumi.data.Capabilities.counted(context, it) }
+        android.util.Log.i(TAG, "access packages: ${visible.size} visible, ${hidden.size} hidden, ${reported.size} from the monitor, ${direct.size} direct, complete=$complete")
+        return merged to complete
     }
 
     /** [packages] as the monitor reads them, for the access pages; empty while it is not running. */
     private suspend fun reportedPackages(packages: List<String>): List<PackageInfo> {
         val service = probe.service.value ?: return emptyList()
         val wanted = com.ybblab.jiumi.data.Capabilities.wantedPermissions(accessGroups).joinToString(",")
-        return packages.chunked(com.ybblab.jiumi.probe.ProbeProtocol.MAX_PERMISSION_PACKAGES).flatMap { batch ->
-            monitorRead(ACCESS_READ_TIMEOUT_MS) {
+        val out = ArrayList<PackageInfo>()
+        for (batch in packages.chunked(com.ybblab.jiumi.probe.ProbeProtocol.MAX_PERMISSION_PACKAGES)) {
+            if (probe.service.value !== service) break
+            val read = monitorRead(ACCESS_READ_TIMEOUT_MS) {
                 com.ybblab.jiumi.data.ReportedPackage.parse(JSONObject(service.packagePermissions(batch.joinToString(","), wanted)))
-            }.getOrNull().orEmpty().map(com.ybblab.jiumi.data.Capabilities::packageInfo)
+            }
+            if (read.exceptionOrNull() is MonitorReadTimeout) break
+            out += read.getOrNull().orEmpty().map(com.ybblab.jiumi.data.Capabilities::packageInfo)
         }
+        return out
     }
 
     private val accessGroups by lazy { com.ybblab.jiumi.data.Capabilities.groupsOf(context) }
@@ -1051,30 +1193,34 @@ class MonitorController(
             _access.value?.let { _access.value = change(it) }
         }
 
+    data class CapabilityChangeResult(val ok: Boolean, val denied: Boolean = false)
+
     /** Use exactly the permissions shown in the confirmation, even if a refresh finished meanwhile. */
     suspend fun changeCapability(def: com.ybblab.jiumi.data.CapabilityDef, holder: com.ybblab.jiumi.data.CapabilityHolder,
-                                 on: Boolean): Boolean = withContext(Dispatchers.IO) {
+                                 on: Boolean): CapabilityChangeResult = withContext(Dispatchers.IO) {
         val key = holder.key
-        val pkg = key.pkg ?: return@withContext false
-        if (_access.value?.packages?.get(pkg)?.applicationInfo?.uid != key.uid) return@withContext false
+        val pkg = key.pkg ?: return@withContext CapabilityChangeResult(false)
+        if (_access.value?.packages?.get(pkg)?.applicationInfo?.uid != key.uid) return@withContext CapabilityChangeResult(false)
         fun ok(r: JSONObject?) = r != null && r.optString("lock").isEmpty() && (r.optJSONArray("failed")?.length() ?: 0) == 0 &&
             !r.optBoolean("failed")
         when (def.kind) {
             com.ybblab.jiumi.data.CapabilityKind.PERMISSIONS -> {
                 val names = if (on) holder.ownedNames else holder.changeable
-                if (names.isEmpty()) return@withContext false
+                if (names.isEmpty()) return@withContext CapabilityChangeResult(false)
                 val result = appAccess(key, if (on) "restoreAll" else "deny", names.joinToString(","))
-                ok(result) && result?.has("rows") == true
+                val done = ok(result) && result?.has("rows") == true
+                CapabilityChangeResult(done, !done && result?.optBoolean("denied") == true)
             }
             com.ybblab.jiumi.data.CapabilityKind.OP -> {
-                val op = def.op ?: return@withContext false
+                val op = def.op ?: return@withContext CapabilityChangeResult(false)
                 val result = appAccess(key, if (on) "opAllow" else "opDeny", op)
-                ok(result) && result?.optJSONArray("ops")?.optJSONObject(0)?.opt("allowed") == on
+                val done = ok(result) && result?.optJSONArray("ops")?.optJSONObject(0)?.opt("allowed") == on
+                CapabilityChangeResult(done, !done && result?.optBoolean("denied") == true)
             }
             com.ybblab.jiumi.data.CapabilityKind.NETWORK -> {
                 val done = ok(appAccess(key, if (on) "networkAllow" else "networkDeny"))
                 if (done) editAccess { s -> s.withChange(key) { c -> c.copy(network = !on) } }
-                done
+                CapabilityChangeResult(done)
             }
             com.ybblab.jiumi.data.CapabilityKind.BATTERY -> {
                 val done = ok(background(key, if (on) "batteryRestore" else "batteryRemove"))
@@ -1084,10 +1230,18 @@ class MonitorController(
                     }
                     s.copy(reported = reported).withChange(key) { c -> c.copy(battery = !on) }
                 }
-                done
+                CapabilityChangeResult(done)
             }
-            else -> false
+            else -> CapabilityChangeResult(false)
         }
+    }
+
+    /** Reapplies every saved network restriction right now, starting the monitor first if needed. */
+    internal suspend fun restoreAllNetworkRestrictions(): com.ybblab.jiumi.data.NetworkRestoreSummary = withContext(Dispatchers.IO) {
+        val service = ensureMonitor() ?: return@withContext com.ybblab.jiumi.data.NetworkRestoreSummary(monitorMissing = true)
+        val summary = networkManagement.restoreAllNow(service, local.value.expertMode)
+        if (_access.value != null) refreshAccess()
+        summary
     }
 
     /** The running monitor, started (or resumed) first when it is not; null when it would not start. */
@@ -1309,30 +1463,43 @@ class MonitorController(
      * For a problem report: the phone, the way the monitor is started, the monitor's own account (its
      * identity, SELinux context and log) and what failed in reaching it. No recorded events.
      */
-    private fun monitorDiagnostics(): String = buildString {
-        appendLine("Jiumi ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE}), monitor protocol ${com.ybblab.jiumi.probe.ProbeProtocol.VERSION}")
-        appendLine("${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}, Android ${android.os.Build.VERSION.RELEASE} " +
-            "(API ${android.os.Build.VERSION.SDK_INT}), ${android.os.Build.DISPLAY}")
-        val status = local.value
-        appendLine("method=${access.method.value} root=${access.root.state.value} shizuku=${access.shizuku.state.value}")
-        appendLine("busy=${status.busy} problem=${status.problem} session open=${store.hasOpenSession()}")
-        val service = probe.service.value
-        if (service == null) appendLine("monitor: not connected")
-        else runCatching { org.json.JSONObject(service.diagnostics()) }.fold(
-            onSuccess = { d ->
-                appendLine("monitor: uid=${d.optInt("uid")} pid=${d.optInt("pid")} context=${d.optString("context")} " +
-                    "up=${d.optLong("uptimeMs") / 1000}s")
-                appendLine()
-                appendLine("--- monitor log")
-                appendLine(d.optString("log").trimEnd())
-            },
-            onFailure = { appendLine("monitor: connected, but did not answer: ${it.javaClass.simpleName}: ${it.message}") }
-        )
-        appendLine()
-        appendLine("--- app")
-        listOf("$MONITOR_LOG.1", MONITOR_LOG).map { java.io.File(context.filesDir, "logs/$it") }.filter { it.isFile }
-            .forEach { append(it.readText()) }
-    }.trimEnd() + "\n"
+    suspend fun monitorDiagnostics(): String = withContext(Dispatchers.IO) {
+        buildString {
+            appendLine("Jiumi ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE}), monitor protocol ${com.ybblab.jiumi.probe.ProbeProtocol.VERSION}")
+            appendLine("${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}, Android ${android.os.Build.VERSION.RELEASE} " +
+                "(API ${android.os.Build.VERSION.SDK_INT}), ${android.os.Build.DISPLAY}")
+            val status = local.value
+            appendLine("method=${access.method.value} root=${access.root.state.value} shizuku=${access.shizuku.state.value}")
+            appendLine("busy=${status.busy} problem=${status.problem} session open=${store.hasOpenSession()}")
+            access.root.lastDiagnostic?.let { appendLine("root diagnostic: $it") }
+            access.shizuku.lastDiagnostic?.let { appendLine("shizuku diagnostic: $it") }
+            val service = probe.service.value
+            if (service == null) appendLine("monitor: not connected")
+            else monitorRead(DIAGNOSTICS_TIMEOUT_MS) { org.json.JSONObject(service.diagnostics()) }.fold(
+                onSuccess = { d ->
+                    appendLine("monitor: uid=${d.optInt("uid")} pid=${d.optInt("pid")} context=${d.optString("context")} " +
+                        "up=${d.optLong("uptimeMs") / 1000}s")
+                    if (d.has("spoolSeq")) {
+                        val failNote = d.optString("spoolLastError").takeIf(String::isNotEmpty)?.let { " lastError=$it" }.orEmpty()
+                        appendLine("spool: seq=${d.optLong("spoolSeq")} bytes=${d.optLong("spoolBytes")} " +
+                            "writeFailures=${d.optLong("spoolWriteFailures")}$failNote")
+                    }
+                    appendLine()
+                    appendLine("--- monitor log")
+                    appendLine(d.optString("log").trimEnd())
+                },
+                onFailure = { error ->
+                    val detail = if (error is MonitorReadTimeout) "timed out after ${DIAGNOSTICS_TIMEOUT_MS}ms"
+                        else "${error.javaClass.simpleName}: ${error.message}"
+                    appendLine("monitor: connected, but did not answer: $detail")
+                }
+            )
+            appendLine()
+            appendLine("--- app")
+            listOf("$MONITOR_LOG.1", MONITOR_LOG).map { java.io.File(context.filesDir, "logs/$it") }.filter { it.isFile }
+                .forEach { append(it.readText()) }
+        }.trimEnd() + "\n"
+    }
 
     fun pairingDiagnostics(): String = buildString {
         appendLine("Jiumi ${BuildConfig.VERSION_NAME} | Android API ${android.os.Build.VERSION.SDK_INT}")
@@ -1468,7 +1635,9 @@ class MonitorController(
             }
             val grants = pairing.shell(ownPermissionsCommand()) ?: return Problem.CONNECT
             if (grants.exitCode != 0) android.util.Log.w(TAG, "Wireless ADB optional grants exited with ${grants.exitCode}")
-            val start = pairing.shell(probe.startCommand(probeConfiguration())) ?: return Problem.CONNECT
+            val rawStart = probe.startCommand(probeConfiguration())
+            val startCmd = if (pairing.isRootShell) rootProbeStartCommand(rawStart) else rawStart
+            val start = pairing.shell(startCmd) ?: return Problem.CONNECT
             if (start.exitCode != 0) {
                 val detail = launchDetail(start.output)
                 android.util.Log.w(TAG, "Wireless ADB probe launch exited with ${start.exitCode}$detail")
@@ -1488,10 +1657,12 @@ class MonitorController(
         var launchExitCode = 0
         var launchOutput = ""
         val result = try {
-            networkAdb.use { shell ->
+            networkAdb.use { shell, isRoot ->
                 val grants = shell.shell(ownPermissionsCommand())
                 if (grants.exitCode != 0) android.util.Log.w(TAG, "Network ADB optional grants exited with ${grants.exitCode}")
-                val started = shell.shell(probe.startCommand(probeConfiguration()))
+                val rawStart = probe.startCommand(probeConfiguration())
+                val startCmd = if (isRoot) rootProbeStartCommand(rawStart) else rawStart
+                val started = shell.shell(startCmd)
                 launchExitCode = started.exitCode
                 launchOutput = started.output
             }
@@ -1524,9 +1695,17 @@ class MonitorController(
         }
     }
 
+    /** Drops a root ADB shell (uid 0) down to shell (uid 2000) via libjiumi_shell.so before launching the monitor. */
+    private fun rootProbeStartCommand(startCommand: String): String {
+        val launcher = java.io.File(context.applicationInfo.nativeLibraryDir, "libjiumi_shell.so")
+        return "exec ${com.ybblab.jiumi.probe.ProbeLaunch.quote(launcher.absolutePath)} " +
+            "--prepare ${com.ybblab.jiumi.probe.ProbeLaunch.quote(context.packageName)} " +
+            com.ybblab.jiumi.probe.ProbeLaunch.quote(startCommand)
+    }
+
     private suspend fun startOverRoot(launched: () -> Unit): Problem? {
         val command = ownPermissionsCommand() + "\n" + probe.startCommand(probeConfiguration(), stopWhenDeveloperOff = false)
-        if (!access.root.shell(command, PROBE_SHELL_MS)) {
+        if (!access.root.shell(command, PROBE_SHELL_MS, prepareDir = context.packageName)) {
             access.root.lastDiagnostic?.let { note("root launch failed: $it") }
             return Problem.START
         }
@@ -1618,6 +1797,7 @@ class MonitorController(
         scope.launch {
             try {
                 val ok = access.shizuku.requestAuthorization()
+                if (!ok) access.shizuku.lastDiagnostic?.let { note("shizuku authorize failed: $it") }
                 if (access.method.value != AccessMethod.SHIZUKU) return@launch
                 val problem = if (ok) null else access.shizuku.refresh().unavailable?.startProblem()
                 local.update {
@@ -1699,7 +1879,11 @@ class MonitorController(
                 }
             } }
             val stopped = withTimeoutOrNull(STOP_TIMEOUT_MS) { work.await() }
-                ?: Result.failure(java.util.concurrent.TimeoutException("monitor did not finish in ${STOP_TIMEOUT_MS / 1000}s"))
+                ?: run {
+                    // Cancel so a wait on manageLock/syncLock or probe death releases instead of blocking retries.
+                    work.cancel()
+                    Result.failure(java.util.concurrent.TimeoutException("monitor did not finish in ${STOP_TIMEOUT_MS / 1000}s"))
+                }
             if (stopped.isFailure) {
                 android.util.Log.w(TAG, "Could not finish monitoring", stopped.exceptionOrNull())
                 note("stop not confirmed", stopped.exceptionOrNull())
@@ -1942,14 +2126,15 @@ class MonitorController(
     /** Pulls what the monitor recorded (when it runs) and rebuilds the report from the store. */
     fun refresh() {
         scope.launch(Dispatchers.IO) {
+            val service = probe.service.value
             syncLock.withLock {
-                probe.service.value?.let { service ->
-                    configure(service)
-                    runCatching { sync.sync(service) }.onFailure { android.util.Log.w(TAG, "sync failed", it); note("sync failed", it) }
-                    refreshLocationProviders(service)
+                service?.let { s ->
+                    configure(s)
+                    runCatching { sync.pullEvents(s) }.onFailure { android.util.Log.w(TAG, "sync failed", it); note("sync failed", it) }
                 }
                 rebuild()
             }
+            service?.let(::scheduleHistoryRefresh)
             checkFreezes()
         }
     }
@@ -1965,17 +2150,33 @@ class MonitorController(
         try {
             configure(service)
             pendingLive = pullLiveChanges(service) || pendingLive
-            refreshLocationProviders(service)
             // A long range costs more to rebuild; give the phone a breather in proportion.
             if (pendingLive && scrollingTimelines.isEmpty() && System.currentTimeMillis() - rebuiltAt >= rebuildCostMs * 4) rebuild()
         } finally {
             syncLock.unlock()
         }
+        scheduleHistoryRefresh(service)
         checkFreezes()
     }
 
+    private fun scheduleHistoryRefresh(service: com.ybblab.jiumi.probe.IProbeService) {
+        scope.launch(Dispatchers.IO) {
+            if (!historyLock.tryLock()) return@launch
+            val changed = try {
+                val historyChanged = runCatching { sync.pullHistory(service) }
+                    .onFailure { android.util.Log.w(TAG, "history sync failed", it); note("history sync failed", it) }
+                    .getOrDefault(false)
+                refreshLocationProviders(service)
+                historyChanged
+            } finally {
+                historyLock.unlock()
+            }
+            if (changed) syncLock.withLock { rebuild() }
+        }
+    }
+
     private fun pullLiveChanges(service: com.ybblab.jiumi.probe.IProbeService): Boolean =
-        runCatching { sync.sync(service) }.onFailure { android.util.Log.w(TAG, "sync failed", it); note("sync failed", it) }.getOrDefault(false)
+        runCatching { sync.pullEvents(service) > 0 }.onFailure { android.util.Log.w(TAG, "sync failed", it); note("sync failed", it) }.getOrDefault(false)
 
     private val scrollingTimelines = java.util.concurrent.ConcurrentHashMap.newKeySet<Any>()
 
@@ -2084,8 +2285,9 @@ class MonitorController(
     }
 
     // Call tracing is always on: most kinds of data (device IDs, clipboard, the app list) are seen only by it.
-    private fun probeConfiguration(): String = rules.monitorConfig(true, local.value.spoolLimitMb,
-        monitoringExclusions.value.toJson())
+    private fun probeConfiguration(): String = JSONObject(
+        rules.monitorConfig(true, local.value.spoolLimitMb, monitoringExclusions.value.toJson())
+    ).put("probeToken", probe.sessionToken).toString()
 
     @Synchronized
     private fun configure(service: com.ybblab.jiumi.probe.IProbeService) {
@@ -2162,7 +2364,7 @@ class MonitorController(
                 .map { LogExport.SessionRow(it, coverage(it, now)) }
             val pairingLog = java.io.File(context.filesDir, "logs/adb.log").takeIf { it.isFile }?.readBytes()
             // One app's record carries what the app is, for whoever reads it; no diagnostics of the monitor.
-            val profile = only?.pkg?.let { com.ybblab.jiumi.data.AppProfile.read(context.packageManager, it) }
+            val profile = only?.pkg?.let { com.ybblab.jiumi.data.AppProfile.read(context, it) }
             val diagnostics = if (only != null) emptyMap() else
                 listOfNotNull(pairingLog?.let { "pairing.log" to it }, "monitor.txt" to monitorDiagnostics().toByteArray()).toMap()
             // The app's own APKs go with it, so whoever looks into it has the code as installed.
@@ -2225,7 +2427,9 @@ class MonitorController(
         const val TAG = "JiumiSync"
         /** Access reads that give up after [ACCESS_READ_TIMEOUT_MS]; changes run to their end. */
         val ACCESS_READS = setOf("permissions", "network", "ops")
-        const val ACCESS_FRESH_MS = 10_000L
+        val PERMISSION_WRITES = setOf("allow", "deny", "denyAll", "restoreAll")
+        val OP_WRITES = setOf("opAllow", "opDeny")
+        const val ACCESS_FRESH_MS = 60_000L
         /** Well past what one app's read takes, a few platform commands, even on a slow phone. */
         const val ACCESS_READ_TIMEOUT_MS = 20_000L
         /** The lists across every app run a few dozen platform commands. */
@@ -2243,6 +2447,8 @@ class MonitorController(
         const val START_TIMEOUT_MS = 15_000L
         /** How long a stop waits for the monitor to save its last records and go. */
         const val STOP_TIMEOUT_MS = 30_000L
+        const val DIAGNOSTICS_TIMEOUT_MS = 3_000L
+        const val ROOT_PREPARE_MS = 5_000L
         const val PROBE_SHELL_MS = 30_000L
         const val SHELL_PACKAGES_FILE = "shell_packages.json"
         const val LOCATION_PROVIDERS_FILE = "location_providers.json"
@@ -2270,6 +2476,38 @@ class MonitorController(
         /** The app-list permission some phone makers add; granted where the phone defines it. */
         const val GET_INSTALLED_APPS = "com.android.permission.GET_INSTALLED_APPS"
     }
+}
+
+private const val ROOT_PERMISSION_OK = "__JIUMI_PERM_OK__:"
+private val ROOT_PERMISSION_NAME = Regex("""[A-Za-z0-9_.]+""")
+private val ROOT_OP_NAME = Regex("""[A-Z0-9_]+""")
+private val ROOT_OP_MODES = setOf("default", "allow", "foreground", "ignore", "deny", "errored")
+private val ROOT_OP_ALLOW_MODES = setOf("default", "allow", "foreground")
+
+internal fun buildRootOpCommand(user: Int, pkg: String, op: String, mode: String): String? {
+    if (user < 0 || !Management.isPackageName(pkg) || !ROOT_OP_NAME.matches(op) || mode !in ROOT_OP_MODES) return null
+    return "cmd appops set --user $user $pkg $op $mode"
+}
+
+internal fun buildRootPermissionCommand(user: Int, pkg: String, permissions: List<String>, allow: Boolean): String? {
+    if (user < 0 || !Management.isPackageName(pkg) || permissions.isEmpty()) return null
+    val unique = permissions.distinct()
+    if (unique.any { !ROOT_PERMISSION_NAME.matches(it) }) return null
+    val verb = if (allow) "grant" else "revoke"
+    return unique.joinToString("\n") { perm ->
+        "cmd package $verb --user $user $pkg $perm && printf '%s%s\\n' $ROOT_PERMISSION_OK $perm"
+    }
+}
+
+internal fun parseRootPermissionCompletions(output: String, expected: Collection<String>): List<String> {
+    val allowed = expected.toSet()
+    return output.lineSequence()
+        .map(String::trim)
+        .filter { it.startsWith(ROOT_PERMISSION_OK) }
+        .map { it.removePrefix(ROOT_PERMISSION_OK).trim() }
+        .filter { it in allowed }
+        .distinct()
+        .toList()
 }
 
 internal fun ShizukuFailure.startProblem(commandProblem: MonitorController.Problem = MonitorController.Problem.START_COMMAND): MonitorController.Problem =

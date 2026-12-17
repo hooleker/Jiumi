@@ -45,7 +45,7 @@ internal class PerfettoTracer(
     private val buckets = LinkedHashMap<CallKey, ObservationBucket>()
     @Volatile private var finishing = false
     private var incomplete = false
-    @Volatile private var activeSession: Session? = null
+    private val runningSessions = ArrayList<Session>()
 
     /** [thread] is the calling thread's name, which often tells an SDK apart from its host app. */
     private data class Client(val pid: Int, val uid: Int, val process: String, val thread: String?)
@@ -56,6 +56,8 @@ internal class PerfettoTracer(
      * [packets] needs the platform's packet data source, which exists from Android 14.
      */
     fun configure(calls: Boolean, selected: Collection<String>, providerOperations: Map<Int, String>, packets: Boolean) {
+        // Query perfetto outside [lock] so finishRecording() and the tracer loop never stall on it.
+        val packetTraceOn = packets && android.os.Build.VERSION.SDK_INT >= 34 && packetSourceRegistered
         synchronized(lock) {
             methods = selected.toSet()
             providerHosts = selected.filter { it.startsWith(PROVIDER_PREFIX) }
@@ -64,7 +66,7 @@ internal class PerfettoTracer(
             interfaces = selected.filter { it.endsWith(".*") }.map { it.removeSuffix(".*") }.toSet()
             callsOn = calls && selected.isNotEmpty()
             // Some ROMs ship Android 14+ without the data source; byte counts are then unknown, not zero.
-            packetsOn = packets && android.os.Build.VERSION.SDK_INT >= 34 && packetSourceRegistered
+            packetsOn = packetTraceOn
             connections.countingBytes = packetsOn
             lock.notifyAll()
         }
@@ -85,16 +87,19 @@ internal class PerfettoTracer(
                 continue
             }
             val current = running ?: startSession() ?: run { waitUntilFinishing(RETRY_MS); null } ?: continue
-            activeSession = current
             // Start the next session before this one ends so no call falls between them.
             waitUntilFinishing(SESSION_MS - OVERLAP_MS)
             val next = if (enabled && !finishing) startSession() else null
             finish(current)
-            activeSession = next
-            running = next
+            if (finishing && next != null) {
+                // Stop arrived during overlap; drop the barely-started successor so draining finishes in time.
+                discard(next)
+                running = null
+            } else {
+                running = next
+            }
         }
         running?.let(::finish)
-        activeSession = null
         buckets.values.forEach(::flush)
         buckets.clear()
     }
@@ -115,7 +120,7 @@ internal class PerfettoTracer(
             finishing = true
             // SIGTERM tells perfetto to flush its trace buffer immediately and exit 0, rather than
             // blocking stopMonitor() for the remainder of SESSION_MS (30 s).
-            runCatching { activeSession?.process?.destroy() }
+            runningSessions.forEach { session -> runCatching { session.process.destroy() } }
             lock.notifyAll()
         }
         join(DRAIN_TIMEOUT_MS)
@@ -123,7 +128,7 @@ internal class PerfettoTracer(
         return incomplete
     }
 
-    private class Session(val process: Process, val file: File, val startedAt: Long)
+    private class Session(val process: Process, val file: File, val startedAt: Long, val drain: Thread)
 
     private fun startSession(): Session? = runCatching {
         val file = File(TRACE_DIRECTORY, "$packageName-calls-${sessionCounter++ % 4}.pftrace")
@@ -134,31 +139,61 @@ internal class PerfettoTracer(
         register(process)
         try {
             process.outputStream.use { it.write(config().toByteArray()) }
-            Session(process, file, startedAt)
+            // Drain stdout/stderr throughout the session so warnings can never fill the 64 KB pipe.
+            val drain = Thread({
+                runCatching {
+                    process.inputStream.use { input ->
+                        val buf = ByteArray(4096)
+                        while (input.read(buf) >= 0) { /* discard */ }
+                    }
+                }
+            }, "perfetto-drain").apply { isDaemon = true; start() }
+            Session(process, file, startedAt, drain).also { session ->
+                synchronized(lock) {
+                    if (finishing) runCatching { session.process.destroy() }
+                    runningSessions += session
+                }
+            }
         } catch (error: Exception) {
             process.destroy()
+            runCatching { process.inputStream.close() }
             unregister(process)
             file.delete()
             throw error
         }
     }.onFailure { markIncomplete("trace start", it) }.getOrNull()
 
+    private fun discard(session: Session) {
+        try {
+            runCatching { session.process.destroy() }
+            if (!session.process.waitFor(1_500L, TimeUnit.MILLISECONDS)) {
+                session.process.destroyForcibly()
+            }
+            runCatching { session.process.inputStream.close() }
+            session.drain.join(500L)
+        } finally {
+            synchronized(lock) { runningSessions.remove(session) }
+            unregister(session.process)
+            session.file.delete()
+        }
+    }
+
     private fun finish(session: Session) {
-        val drain = Thread({ runCatching { session.process.inputStream.use { it.readBytes() } } }, "perfetto-drain")
-            .apply { isDaemon = true; start() }
         try {
             if (finishing) runCatching { session.process.destroy() }
             if (!session.process.waitFor(FINISH_WAIT_MS, TimeUnit.MILLISECONDS)) {
                 session.process.destroyForcibly()
                 throw IllegalStateException("Perfetto did not finish within ${FINISH_WAIT_MS}ms")
             }
-            drain.join(1_000L)
+            session.drain.join(1_000L)
             check(session.process.exitValue() == 0) { "Perfetto did not finish successfully" }
             check(session.file.isFile && session.file.length() > 0L) { "Perfetto did not produce a trace" }
             record(session.file.readBytes(), session.startedAt)
         } catch (error: Exception) {
             markIncomplete("trace read", error)
         } finally {
+            runCatching { session.process.inputStream.close() }
+            synchronized(lock) { runningSessions.remove(session) }
             unregister(session.process)
             session.file.delete()
         }

@@ -8,8 +8,11 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -25,7 +28,9 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.ybblab.jiumi.MonitorController
 import com.ybblab.jiumi.R
 import com.ybblab.jiumi.data.AppKey
+import com.ybblab.jiumi.data.NetworkRestoreSummary
 import com.ybblab.jiumi.ui.icons.JiumiIcons
+import com.ybblab.jiumi.ui.theme.StatusWarning
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -41,6 +46,8 @@ internal fun NetworkManagementScreen(
     val scope = rememberCoroutineScope()
     var query by rememberSaveable { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
+    var restoring by remember { mutableStateOf(false) }
+    var restoreResult by remember { mutableStateOf<NetworkRestoreSummary?>(null) }
     var saveFailed by remember { mutableStateOf(false) }
     val keys = remember(policy.apps) { policy.apps.values.map { it.key } }
     val names by produceState(emptyMap<AppKey, String>(), keys, labels) {
@@ -69,15 +76,68 @@ internal fun NetworkManagementScreen(
                         }
                     }
                 }
+                val hasApps = policy.apps.isNotEmpty()
                 Card {
                     ListRow(stringResource(R.string.network_management_restore),
                         leading = { IconTile(JiumiIcons.Network) },
                         onClick = if (enabled) ({ toggle(!autoRestore) }) else null) {
                         JiumiSwitch(autoRestore, enabled, toggle)
                     }
+                    InsetDivider()
+                    ListRow(
+                        stringResource(R.string.network_management_restore_now),
+                        subtitle = stringResource(
+                            if (hasApps) R.string.network_management_restore_now_desc
+                            else R.string.network_management_restore_now_empty_desc
+                        ),
+                        leading = { IconTile(JiumiIcons.Undo) },
+                        titleColor = if (hasApps) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
+                        onClick = if (hasApps && !restoring) ({
+                            restoring = true
+                            restoreResult = null
+                            scope.launch {
+                                try {
+                                    restoreResult = controller.restoreAllNetworkRestrictions()
+                                } finally {
+                                    restoring = false
+                                }
+                            }
+                        }) else null
+                    ) {
+                        if (restoring) {
+                            CircularProgressIndicator(
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(18.dp),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        } else if (hasApps) {
+                            Chevron()
+                        }
+                    }
                 }
                 GroupFooter(stringResource(R.string.network_management_restore_desc))
                 if (saveFailed) GroupFooter(stringResource(R.string.network_management_save_error), warning = true)
+                restoreResult?.let { result ->
+                    val (message, warning) = when {
+                        result.monitorMissing -> stringResource(R.string.network_management_restore_needs_monitor) to true
+                        result.failed > 0 && result.applied > 0 ->
+                            stringResource(R.string.network_management_restore_partial, result.applied, result.failed) to true
+                        result.failed > 0 ->
+                            stringResource(R.string.network_management_restore_all_failed, result.failed) to true
+                        result.applied > 0 ->
+                            stringResource(R.string.network_management_restore_done, result.applied) to false
+                        result.stale > 0 ->
+                            stringResource(R.string.network_management_restore_stale, result.stale) to false
+                        else -> null to false
+                    }
+                    if (message != null) GroupFooter(message, warning = warning)
+                }
+                if (restoreResult == null && policy.restoreFailures.isNotEmpty()) {
+                    GroupFooter(
+                        stringResource(R.string.network_management_restore_failures_hint, policy.restoreFailures.size),
+                        warning = true
+                    )
+                }
                 Spacer(Modifier.height(12.dp))
             }
             if (policy.apps.isNotEmpty()) item(key = "search") {
@@ -89,10 +149,27 @@ internal fun NetworkManagementScreen(
             }
             itemsIndexed(apps, key = { _, app -> app.pkg }) { index, app ->
                 val name = names[app.key] ?: app.pkg
+                val statusRes = when {
+                    app.pkg in policy.restoreFailures -> R.string.network_management_restore_failed
+                    boot != null && boot != app.verifiedBoot && policy.shouldRestore(app, boot) ->
+                        R.string.network_management_restore_pending
+                    boot != null && boot != app.verifiedBoot -> R.string.network_management_not_restored
+                    else -> null
+                }
+                val subtitle = listOfNotNull(
+                    statusRes?.let { stringResource(it) },
+                    app.pkg.takeIf { it != name }
+                ).joinToString(" · ").ifEmpty { null }
                 CardSlice(first = index == 0, last = index == apps.lastIndex) {
                     if (index > 0) InsetDivider()
-                    ListRow(name, subtitle = app.pkg.takeIf { it != name }, leading = { AppIcon(labels, app.pkg, LEADING_SIZE) },
-                        onClick = { onOpenApp(app.key) }) {
+                    ListRow(
+                        name,
+                        subtitle = subtitle,
+                        subtitleColor = if (statusRes == R.string.network_management_restore_failed) StatusWarning
+                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                        leading = { AppIcon(labels, app.pkg, LEADING_SIZE) },
+                        onClick = { onOpenApp(app.key) }
+                    ) {
                         Chevron()
                     }
                 }

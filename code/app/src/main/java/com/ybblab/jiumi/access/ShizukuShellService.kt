@@ -3,6 +3,8 @@
 
 package com.ybblab.jiumi.access
 
+import android.content.Context
+import android.os.Binder
 import android.os.Process
 import androidx.annotation.Keep
 import com.ybblab.jiumi.access.IShizukuShellService.ERROR_EXECUTE
@@ -18,10 +20,24 @@ import kotlin.system.exitProcess
  * a package; this process is let go right after.
  */
 @Keep
-class ShizukuShellService : IShizukuShellService.Stub() {
-    override fun getUid(): Int = Process.myUid()
+class ShizukuShellService private constructor(private val ownerUid: Int?) : IShizukuShellService.Stub() {
+    @Keep constructor() : this(null)
+    @Keep constructor(context: Context) : this(resolveOwnerUid(context))
+
+    private fun enforceCaller() {
+        val expected = ownerUid ?: return
+        if (Binder.getCallingUid() != expected) {
+            throw SecurityException("Only the owning app may call ShizukuShellService")
+        }
+    }
+
+    override fun getUid(): Int {
+        enforceCaller()
+        return Process.myUid()
+    }
 
     override fun execute(command: String, timeoutMs: Long): ShizukuCommandResult {
+        enforceCaller()
         if (Process.myUid() != SHELL_UID && Process.myUid() != ROOT_UID) {
             return failure(ERROR_IDENTITY)
         }
@@ -75,5 +91,8 @@ class ShizukuShellService : IShizukuShellService.Stub() {
         const val ROOT_UID = 0
         const val MAX_OUTPUT_CHARS = 128_000
         const val MAX_TIMEOUT_MS = 120_000L
+
+        fun resolveOwnerUid(context: Context): Int? =
+            runCatching { context.packageManager.getPackageUid(context.packageName, 0) }.getOrNull()
     }
 }

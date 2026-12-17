@@ -26,6 +26,12 @@ internal class EventSpool(
 ) {
     @Volatile var limitBytes = DEFAULT_LIMIT_BYTES
     @Volatile var exclusions = MonitoringExclusions()
+    @Volatile var writeFailureCount = 0L
+        private set
+    @Volatile var lastWriteError: String? = null
+        private set
+
+    @Synchronized fun lastSequence(): Long = seq
 
     private var seq: Long
     private var current: File
@@ -88,6 +94,8 @@ internal class EventSpool(
                 writeBytes(line)
             } catch (retryError: IOException) {
                 rollbackWrite(retryError)
+                writeFailureCount++
+                lastWriteError = "${retryError.javaClass.simpleName}: ${retryError.message.orEmpty().take(120)}"
                 throw retryError
             }
         }

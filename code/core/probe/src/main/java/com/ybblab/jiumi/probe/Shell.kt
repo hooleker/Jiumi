@@ -19,19 +19,24 @@ internal object Shell {
         } catch (error: java.io.IOException) {
             throw StartFailed(error)
         }
-        // Fed from its own thread, so a command that writes while it reads cannot stall on a full pipe.
-        val feeder = Thread {
-            runCatching {
-                process.outputStream.use { out ->
-                    if (stdin != null) out.write(stdin.toByteArray())
-                    stdinFile?.inputStream()?.use { it.copyTo(out) }
+        // Only spawn a feeder thread when there is input to stream; otherwise close stdin directly.
+        val feeder = if (stdin != null || stdinFile != null) {
+            Thread({
+                runCatching {
+                    process.outputStream.use { out ->
+                        if (stdin != null) out.write(stdin.toByteArray())
+                        stdinFile?.inputStream()?.use { it.copyTo(out) }
+                    }
                 }
-            }
-        }.apply { start() }
+            }, "shell-feeder").apply { isDaemon = true; start() }
+        } else {
+            runCatching { process.outputStream.close() }
+            null
+        }
         val output = StringBuilder()
         var truncated = false
         var readError: Throwable? = null
-        val reader = Thread {
+        val reader = Thread({
             runCatching {
                 process.inputStream.bufferedReader().use { r ->
                     val buffer = CharArray(8192)
@@ -44,14 +49,17 @@ internal object Shell {
                     }
                 }
             }.onFailure { readError = it }
-        }.apply { start() }
+        }, "shell-reader").apply { isDaemon = true; start() }
         if (!process.waitFor(timeoutMs, TimeUnit.MILLISECONDS)) {
             process.destroyForcibly()
+            runCatching { process.inputStream.close() }
+            runCatching { process.outputStream.close() }
             reader.join(1_000)
+            feeder?.join(500)
             throw IllegalStateException("${command.first()} timed out")
         }
         reader.join(2_000)
-        feeder.join(1_000)
+        feeder?.join(1_000)
         check(!reader.isAlive) { "command output did not finish" }
         readError?.let { throw IllegalStateException("command output could not be read", it) }
         return Result(process.exitValue(), output.toString(), truncated)

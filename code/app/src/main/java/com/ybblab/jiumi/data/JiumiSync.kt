@@ -24,7 +24,17 @@ class JiumiSync(
      * data, with times) and the long-term counts (every kind of data, per day).
      */
     fun sync(service: IProbeService, now: Long = System.currentTimeMillis()): Boolean {
-        var changed = pullEvents(service) > 0
+        val liveChanged = pullEvents(service) > 0
+        val historyChanged = pullHistory(service, now)
+        return liveChanged || historyChanged
+    }
+
+    /**
+     * Reads the system's own discrete access history and long-term op counts. Kept separate from
+     * [pullEvents] so slow platform `dumpsys` reads never block live spool pulls or stopping.
+     */
+    fun pullHistory(service: IProbeService, now: Long = System.currentTimeMillis()): Boolean {
+        var changed = false
         val elapsed = android.os.SystemClock.elapsedRealtime()
         if (elapsed >= discreteRetryAfter && now - store.meta(KEY_DISCRETE_READ_AT) >= DISCRETE_EVERY_MS) {
             discreteRetryAfter = elapsed + HISTORY_RETRY_MS
@@ -90,6 +100,7 @@ class JiumiSync(
         var skip = 0
         while (true) {
             val page = JSONArray(service.readHistoricalOps(since, skip, PAGE_SLOTS))
+            if (page.length() == 0) break
             for (i in 0 until page.length()) {
                 val slot = page.getJSONObject(i)
                 val from = slot.getLong("from")
@@ -110,7 +121,6 @@ class JiumiSync(
                         o.optLong("durationMs"))
                 }
             }
-            if (page.length() < PAGE_SLOTS) break
             skip += page.length()
         }
         if (counts.isNotEmpty()) store.replaceOpCounts(counts, since, slots)

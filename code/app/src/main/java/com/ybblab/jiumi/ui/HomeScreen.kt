@@ -13,10 +13,13 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import kotlinx.coroutines.launch
 import androidx.compose.ui.text.style.TextAlign
 import com.ybblab.jiumi.data.Attention
 import com.ybblab.jiumi.data.AttentionRules
@@ -547,12 +550,14 @@ private fun CornerButton(text: String, enabled: Boolean = true, busy: Boolean = 
 /** The state's dot; while monitoring it breathes, a soft halo swelling and fading behind it. */
 @Composable
 private fun StatusDot(tone: Color, live: Boolean) {
-    val pulse = androidx.compose.animation.core.rememberInfiniteTransition(label = "pulse")
-    val t by pulse.animateFloat(0f, 1f, androidx.compose.animation.core.infiniteRepeatable(
-        androidx.compose.animation.core.tween(1800, easing = androidx.compose.animation.core.FastOutSlowInEasing)), label = "pulseT")
     Box(Modifier.size(18.dp), contentAlignment = Alignment.Center) {
-        if (live) Box(Modifier.size(18.dp).graphicsLayer { scaleX = 0.4f + 0.6f * t; scaleY = 0.4f + 0.6f * t; alpha = 1f - t }
-            .background(tone.copy(alpha = 0.45f), CircleShape))
+        if (live) {
+            val pulse = androidx.compose.animation.core.rememberInfiniteTransition(label = "pulse")
+            val t by pulse.animateFloat(0f, 1f, androidx.compose.animation.core.infiniteRepeatable(
+                androidx.compose.animation.core.tween(1800, easing = androidx.compose.animation.core.FastOutSlowInEasing)), label = "pulseT")
+            Box(Modifier.size(18.dp).graphicsLayer { scaleX = 0.4f + 0.6f * t; scaleY = 0.4f + 0.6f * t; alpha = 1f - t }
+                .background(tone.copy(alpha = 0.45f), CircleShape))
+        }
         Box(Modifier.size(9.dp).background(tone, CircleShape))
     }
 }
@@ -608,7 +613,26 @@ private fun SessionStrip(state: MonitorController.UiState, controller: MonitorCo
         )
         // Retrying is offered by the stop button; when the monitor keeps not answering, the session can still end.
         if (state.problem == Problem.STOP && state.busy == null) {
-            androidx.compose.material3.TextButton(onClick = controller::endAnyway) { Text(stringResource(R.string.action_end_anyway)) }
+            val context = LocalContext.current
+            val scope = rememberCoroutineScope()
+            var copying by remember { mutableStateOf(false) }
+            val copyLabel = stringResource(R.string.monitor_copy_diagnostics)
+            val copied = stringResource(R.string.monitor_diagnostics_copied)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                androidx.compose.material3.TextButton(onClick = controller::endAnyway) {
+                    Text(stringResource(R.string.action_end_anyway))
+                }
+                androidx.compose.material3.TextButton(enabled = !copying, onClick = {
+                    copying = true
+                    scope.launch {
+                        try {
+                            copyToClipboard(context, copyLabel, controller.monitorDiagnostics(), copied)
+                        } finally {
+                            copying = false
+                        }
+                    }
+                }) { Text(copyLabel) }
+            }
         }
     }
 }

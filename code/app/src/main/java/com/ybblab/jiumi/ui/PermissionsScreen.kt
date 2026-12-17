@@ -153,20 +153,32 @@ private fun CapabilityCard(defs: List<CapabilityDef>, counts: Map<String, Int?>?
     }
 }
 
-/** A short name for each permission (perm_<name>), the system's own name for one Jiumi does not name. */
+/** A short name for each permission (perm_<name>), with system labels loaded off the main thread. */
 @Composable
 private fun rememberPermissionLabels(names: List<String>): Map<String, String> {
     val context = LocalContext.current
-    val pm = context.packageManager
-    return remember(names) {
+    val initial = remember(names) {
         names.associateWith { name ->
             @Suppress("DiscouragedApi")
             val id = context.resources.getIdentifier("perm_" + name.substringAfterLast('.').lowercase(), "string", context.packageName)
-            if (id != 0) context.getString(id)
-            else runCatching { pm.getPermissionInfo(name, 0).loadLabel(pm).toString() }.getOrNull()?.takeIf { it.isNotBlank() && it != name }
-                ?: name.substringAfterLast('.')
+            if (id != 0) context.getString(id) else name.substringAfterLast('.')
         }
     }
+    val resolved by produceState(initial, names) {
+        value = initial
+        val pm = context.packageManager
+        val loaded = withContext(Dispatchers.IO) {
+            names.associateWith { name ->
+                @Suppress("DiscouragedApi")
+                val id = context.resources.getIdentifier("perm_" + name.substringAfterLast('.').lowercase(), "string", context.packageName)
+                if (id != 0) context.getString(id)
+                else runCatching { pm.getPermissionInfo(name, 0).loadLabel(pm).toString() }.getOrNull()?.takeIf { it.isNotBlank() && it != name }
+                    ?: name.substringAfterLast('.')
+            }
+        }
+        value = loaded
+    }
+    return resolved
 }
 
 /**
@@ -190,6 +202,7 @@ internal fun CapabilityScreen(controller: MonitorController, labels: AppLabels, 
     // Apps being changed, with the state asked for; their rows show it until the system answers.
     var pending by remember { mutableStateOf(mapOf<String, Boolean>()) }
     var failed by remember { mutableStateOf(setOf<String>()) }
+    var denied by remember { mutableStateOf(false) }
 
     val requested = remember(snapshot?.packages, def) { def.group?.let { g -> snapshot?.requested(g) }.orEmpty() }
     val permissionLabels = rememberPermissionLabels(requested)
@@ -218,8 +231,9 @@ internal fun CapabilityScreen(controller: MonitorController, labels: AppLabels, 
         failed = failed - pkg
         pending = pending + (pkg to on)
         scope.launch {
-            val ok = controller.changeCapability(def, h, on)
-            failed = if (ok) failed - pkg else failed + pkg
+            val result = controller.changeCapability(def, h, on)
+            failed = if (result.ok) failed - pkg else failed + pkg
+            if (result.ok) denied = false else if (result.denied) denied = true
             pending = pending - pkg
         }
     }
@@ -253,6 +267,10 @@ internal fun CapabilityScreen(controller: MonitorController, labels: AppLabels, 
                 })
                 if (networkUnsupported) {
                     GroupFooter(stringResource(R.string.access_lock_unsupported), warning = true)
+                    Spacer(Modifier.height(16.dp))
+                }
+                if (denied) {
+                    GroupFooter(stringResource(R.string.access_permission_denied_hint), warning = true)
                     Spacer(Modifier.height(16.dp))
                 }
             }
@@ -380,10 +398,16 @@ internal fun ChangedAppsScreen(controller: MonitorController, labels: AppLabels,
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val appsVersion by controller.appsVersion.collectAsStateWithLifecycle()
-    val monitor by controller.state.collectAsStateWithLifecycle()
+    val running = accessStatus(controller).first
     val snapshot by controller.accessSnapshot.collectAsStateWithLifecycle()
-    val changes by produceState(snapshot?.changes, snapshot?.changes, appsVersion, monitor.running) { value = controller.changedApps() }
-    val groups = remember(snapshot?.groups) { snapshot?.groups ?: Capabilities.groupsOf(context) }
+    val changes by produceState(snapshot?.changes, appsVersion, running) { value = controller.changedApps() }
+    val groups by produceState(snapshot?.groups.orEmpty(), snapshot?.groups) {
+        value = snapshot?.groups ?: withContext(Dispatchers.IO) { Capabilities.groupsOf(context) }
+    }
+    val appKeys = remember(changes?.apps) { changes?.apps?.map { it.key }.orEmpty() }
+    val appNames by produceState(emptyMap<AppKey, String>(), appKeys, labels) {
+        value = withContext(Dispatchers.IO) { appKeys.associateWith(labels::label) }
+    }
     var working by remember { mutableStateOf(setOf<String>()) }
     var failed by remember { mutableStateOf(mapOf<String, Int>()) }
     var asking by remember { mutableStateOf<MonitorController.ChangedApp?>(null) }
@@ -399,8 +423,9 @@ internal fun ChangedAppsScreen(controller: MonitorController, labels: AppLabels,
 
     asking?.let { change ->
         val lines = changeLines(change, groups)
+        val appTitle = appNames[change.key] ?: change.key.pkg.orEmpty()
         ConfirmDialog(
-            title = stringResource(R.string.confirm_undo_title, labels.label(change.key)),
+            title = stringResource(R.string.confirm_undo_title, appTitle),
             text = {
                 Column {
                     Text(stringResource(R.string.confirm_undo_body), style = MaterialTheme.typography.bodyMedium,
@@ -426,29 +451,27 @@ internal fun ChangedAppsScreen(controller: MonitorController, labels: AppLabels,
                     }
                 }
                 current.apps.isEmpty() -> item { EmptyCard(stringResource(R.string.changed_apps_none)) }
-                else -> item {
-                    Card {
-                        current.apps.forEachIndexed { index, change ->
-                            if (index > 0) InsetDivider()
-                            val pkg = change.key.pkg.orEmpty()
-                            val lines = changeLines(change, groups)
-                            ListRow(labels.label(change.key), leading = { AppIcon(labels, pkg, 40) }, onClick = { onOpenApp(change.key) },
-                                extra = {
-                                    lines.forEach { line ->
-                                        Text(line, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            modifier = Modifier.padding(top = 2.dp))
-                                    }
-                                    failed[pkg]?.let {
-                                        Text(stringResource(R.string.undo_changes_partial, it), style = MaterialTheme.typography.bodySmall,
-                                            color = StatusWarning, modifier = Modifier.padding(top = 2.dp))
-                                    }
-                                }) {
-                                if (pkg in working) Box(Modifier.size(width = 52.dp, height = 32.dp), contentAlignment = Alignment.Center) {
-                                    CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(18.dp),
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                } else ActionText(stringResource(R.string.undo_changes_confirm), enabled = working.isEmpty()) {
-                                    asking = change
+                else -> itemsIndexed(current.apps, key = { _, c -> c.key.pkg ?: "uid:${c.key.uid}" }) { index, change ->
+                    val pkg = change.key.pkg.orEmpty()
+                    val lines = changeLines(change, groups)
+                    CardSlice(index == 0, index == current.apps.lastIndex) {
+                        if (index > 0) InsetDivider()
+                        ListRow(appNames[change.key] ?: pkg, leading = { AppIcon(labels, pkg, 40) }, onClick = { onOpenApp(change.key) },
+                            extra = {
+                                lines.forEach { line ->
+                                    Text(line, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(top = 2.dp))
                                 }
+                                failed[pkg]?.let {
+                                    Text(stringResource(R.string.undo_changes_partial, it), style = MaterialTheme.typography.bodySmall,
+                                        color = StatusWarning, modifier = Modifier.padding(top = 2.dp))
+                                }
+                            }) {
+                            if (pkg in working) Box(Modifier.size(width = 52.dp, height = 32.dp), contentAlignment = Alignment.Center) {
+                                CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(18.dp),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            } else ActionText(stringResource(R.string.undo_changes_confirm), enabled = working.isEmpty()) {
+                                asking = change
                             }
                         }
                     }

@@ -107,6 +107,9 @@ class AirModePairingManager(
         get() = _pairingTrustState.value == PairingTrustState.PAIRING_REQUIRED
     val isShellReady: Boolean
         get() = _state.value == PairingState.CONNECTED && activeConnection != null
+    /** True when the active ADB shell is running as uid 0 (e.g. `adb root` or a rooted OEM ROM). */
+    val isRootShell: Boolean
+        get() = activeShellUid == AdbShellResult.ANDROID_ROOT_UID
 
     // Blocking shell reads run on recyclable threads so a timed-out read never pins a caller.
     private val shellTimeoutExecutor = Executors.newCachedThreadPool { r ->
@@ -123,6 +126,7 @@ class AirModePairingManager(
     private var pairingClient: AirPairingClient? = null
     @Volatile private var activeConnection: AirAdbClient? = null
     @Volatile private var activeEndpoint: ActiveAirEndpoint? = null
+    @Volatile private var activeShellUid: Int? = null
     private var pairingTimeoutJob: Job? = null
     private var discoveryTimeoutJob: Job? = null
     private var queuedPairCode: String? = null
@@ -768,6 +772,7 @@ class AirModePairingManager(
         activeConnection?.close()
         activeConnection = null
         activeEndpoint = null
+        activeShellUid = null
         if (_state.value == PairingState.CONNECTED || _state.value == PairingState.CONNECTING) {
             _state.value = PairingState.IDLE
         }
@@ -814,7 +819,7 @@ class AirModePairingManager(
                 return@withLock false
             }
             val uid = identityOutput.uid
-            if (uid != AdbShellResult.ANDROID_SHELL_UID) {
+            if (!identityOutput.isSupportedUid) {
                 val failure = if (uid == null) AirPairingFailure.ADB_IDENTITY_RESPONSE_MISSING else AirPairingFailure.ADB_WRONG_IDENTITY
                 val diagnostic = "stage=shell_identity reason=unexpected_uid source=$source uid=$uid exit=${identityOutput.exitCode}"
                 if (local) forgetVerifiedPort()
@@ -837,6 +842,7 @@ class AirModePairingManager(
                 }
                 activeConnection = connection
                 activeEndpoint = ActiveAirEndpoint(host, port, source)
+                activeShellUid = uid
                 markPairingTrusted(connectPort = port.takeUnless { local })
                 _failure.value = null
                 log.pairingEvent("ADB shell connected source=$source uid=$uid")
@@ -1043,8 +1049,19 @@ class AirModePairingManager(
 
     private fun loopbackPort(connection: AirAdbClient): Int? = runCatching {
         val addresses = connection.shell("getprop service.adb.listen_addrs")
+        if (addresses.exitCode != 0) return@runCatching null
+        // Stock Android user builds omit /system/bin/ss; prefer /proc/net/tcp* and fall back to ss.
+        val tcp4 = connection.shell("cat /proc/net/tcp")
+        if (tcp4.exitCode == 0 && tcp4.output.isNotBlank()) {
+            val tcp6 = connection.shell("cat /proc/net/tcp6 2>/dev/null || true")
+            return@runCatching LoopbackAdbPort.verifiedFromProcNet(
+                addresses.output,
+                tcp4.output,
+                if (tcp6.exitCode == 0) tcp6.output else ""
+            )
+        }
         val listeners = connection.shell("ss -ltn")
-        if (addresses.exitCode == 0 && listeners.exitCode == 0) {
+        if (listeners.exitCode == 0) {
             LoopbackAdbPort.verified(addresses.output, listeners.output)
         } else null
     }.getOrNull()

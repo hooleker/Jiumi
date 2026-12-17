@@ -3,11 +3,14 @@
 
 package com.ybblab.jiumi.data
 
+import android.app.usage.StorageStatsManager
+import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.ComponentInfo
 import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
+import android.os.Process
 import org.json.JSONArray
 import org.json.JSONObject
 import java.security.MessageDigest
@@ -41,9 +44,21 @@ data class AppProfile(
     /** Native libraries as "abi/name.so"; null when the APKs could not be read. */
     val nativeLibraries: List<String>?,
     val requestedPermissions: List<String>,
-    val components: List<Component>
+    val components: List<Component>,
+    /** Installer package name reported by PackageManager; null when unknown or preinstalled. */
+    val installer: String? = null,
+    /** Storage usage from StorageStatsManager; null when usage access is unavailable. */
+    val storage: StorageUsage? = null,
+    val sourceDir: String? = null,
+    val dataDir: String? = null,
+    val externalDataDir: String? = null
 ) {
     enum class Kind(val id: String) { ACTIVITY("activity"), SERVICE("service"), RECEIVER("receiver"), PROVIDER("provider") }
+
+    /** App, user-data and cache bytes as reported by Android StorageStatsManager. */
+    data class StorageUsage(val appBytes: Long, val dataBytes: Long, val cacheBytes: Long) {
+        val totalBytes: Long get() = appBytes + dataBytes + cacheBytes
+    }
 
     /** [enabled] is the state now, a change made at runtime included; [boot] marks a receiver of the boot broadcasts. */
     data class Component(val kind: Kind, val name: String, val exported: Boolean, val enabled: Boolean, val boot: Boolean = false)
@@ -51,7 +66,14 @@ data class AppProfile(
     fun toJson(): JSONObject = JSONObject()
         .put("package", pkg).put("version_name", versionName).put("version_code", versionCode)
         .put("target_sdk", targetSdk).put("min_sdk", minSdk).put("installed_at", Csv.time(installedAt)).put("updated_at", Csv.time(updatedAt))
-        .put("apk_bytes", apkBytes).put("splits", splits).put("shared_user_id", sharedUserId)
+        .put("installer", installer)
+        .put("apk_bytes", apkBytes).put("splits", splits)
+        .put("storage_total_bytes", storage?.totalBytes)
+        .put("storage_app_bytes", storage?.appBytes)
+        .put("storage_data_bytes", storage?.dataBytes)
+        .put("storage_cache_bytes", storage?.cacheBytes)
+        .put("apk_path", sourceDir).put("data_dir", dataDir).put("external_data_dir", externalDataDir)
+        .put("shared_user_id", sharedUserId)
         .put("shared_uid_packages", JSONArray(sharedUidPeers)).put("uses_cleartext_traffic", cleartextTraffic)
         .put("debuggable", debuggable).put("signing_sha256", JSONArray(signers)).put("same_signer_packages", JSONArray(sameSigner))
         .put("native_libraries", nativeLibraries?.let(::JSONArray)).put("requested_permissions", JSONArray(requestedPermissions))
@@ -61,14 +83,28 @@ data class AppProfile(
         }))
 
     companion object {
-        private val cache = HashMap<String, AppProfile>()
+        private const val MAX_CACHED_PROFILES = 64
+        private val cache = object : LinkedHashMap<String, AppProfile>(16, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, AppProfile>?): Boolean =
+                size > MAX_CACHED_PROFILES
+        }
         private var signerIndex: Pair<Int, Map<String, List<String>>>? = null
+
+        /**
+         * Reads [pkg] for this user, including live storage stats when permitted; null when not
+         * installed or hidden from this app.
+         */
+        fun read(context: Context, pkg: String): AppProfile? {
+            val base = read(context.packageManager, pkg, context.getExternalFilesDir(null)?.path) ?: return null
+            val storage = readStorage(context, pkg)
+            return if (storage == base.storage) base else base.copy(storage = storage)
+        }
 
         /**
          * Reads [pkg] for this user; null when it is not installed or hidden from this app. Kept until
          * the app is updated, so it opens again at once.
          */
-        fun read(pm: PackageManager, pkg: String): AppProfile? {
+        fun read(pm: PackageManager, pkg: String, ownExternalFilesDir: String? = null): AppProfile? {
             val base = runCatching {
                 pm.getPackageInfo(pkg, PackageManager.GET_SIGNING_CERTIFICATES or PackageManager.GET_PERMISSIONS or
                     PackageManager.MATCH_DISABLED_COMPONENTS)
@@ -99,6 +135,10 @@ data class AppProfile(
             val apks = listOfNotNull(app.sourceDir) + app.splitSourceDirs.orEmpty()
             val sizes = apks.map { runCatching { java.io.File(it).length().takeIf { n -> n > 0 } }.getOrNull() }
             val signers = signers(base)
+            val installer = runCatching {
+                val info = pm.getInstallSourceInfo(pkg)
+                info.installingPackageName ?: info.initiatingPackageName ?: info.originatingPackageName
+            }.getOrNull()?.takeIf { it.isNotBlank() }
             return AppProfile(
                 pkg = pkg,
                 versionName = base.versionName,
@@ -117,8 +157,31 @@ data class AppProfile(
                 sameSigner = signers.flatMap { signedBy(pm)[it].orEmpty() }.filter { it != pkg }.distinct().sorted(),
                 nativeLibraries = nativeLibraries(apks, app.nativeLibraryDir),
                 requestedPermissions = base.requestedPermissions.orEmpty().toList(),
-                components = components
+                components = components,
+                installer = installer,
+                sourceDir = app.sourceDir?.takeIf { it.isNotBlank() },
+                dataDir = app.dataDir?.takeIf { it.isNotBlank() },
+                externalDataDir = externalDataPath(ownExternalFilesDir, pkg, Process.myUid() / 100_000)
             ).also { synchronized(cache) { cache[pkg] = it } }
+        }
+
+        private fun readStorage(context: Context, pkg: String): StorageUsage? = runCatching {
+            val stats = context.getSystemService(StorageStatsManager::class.java) ?: return null
+            val app = context.packageManager.getApplicationInfo(pkg, 0)
+            val result = stats.queryStatsForPackage(app.storageUuid, pkg, Process.myUserHandle())
+            StorageUsage(
+                appBytes = result.appBytes.coerceAtLeast(0L),
+                dataBytes = (result.dataBytes - result.cacheBytes).coerceAtLeast(0L),
+                cacheBytes = result.cacheBytes.coerceAtLeast(0L)
+            )
+        }.getOrNull()
+
+        /** Derives `/storage/.../Android/data/<pkg>` from this app's own external files directory. */
+        internal fun externalDataPath(ownExternalFilesDir: String?, pkg: String, userId: Int): String {
+            val marker = "/Android/data/"
+            val root = ownExternalFilesDir?.substringBefore(marker)?.takeIf { it.isNotEmpty() && marker in ownExternalFilesDir }
+                ?: "/storage/emulated/$userId"
+            return "$root$marker$pkg"
         }
 
         /**

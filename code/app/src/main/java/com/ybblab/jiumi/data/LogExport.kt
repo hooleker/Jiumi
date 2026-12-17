@@ -131,6 +131,9 @@ class LogExport(
     companion object {
         private const val BOM = "\uFEFF"
 
+        private fun mdCell(value: Any?): String =
+            value?.toString().orEmpty().replace('\r', ' ').replace('\n', ' ').replace("|", "\\|")
+
         /**
          * Each app's totals over the window as a Markdown table, busiest first, with how the files fit
          * together. Only counts the record holds; it names no app good or bad.
@@ -140,7 +143,7 @@ class LogExport(
             appendLine("# Jiumi record summary")
             appendLine()
             appendLine("- Window: ${Csv.time(from)} – ${Csv.time(to)}")
-            if (only != null) appendLine("- App: ${label(only)} (${only.pkg ?: "uid ${only.uid}"}, uid ${only.uid}); raw/ holds every row of this UID")
+            if (only != null) appendLine("- App: ${mdCell(label(only))} (${only.pkg ?: "uid ${only.uid}"}, uid ${only.uid}); raw/ holds every row of this UID")
             appendLine("- Apps with records: ${report.apps.size}")
             appendLine()
             appendLine("Counts are what Jiumi recorded on this phone. `accesses` went through; `refused` were denied by the system;")
@@ -154,13 +157,13 @@ class LogExport(
                 val cells = listOf(label(a.key), a.key.pkg.orEmpty(), a.key.uid, a.kind.id, a.accesses, a.calls, a.denied, a.background,
                     a.processStarts, a.destinations, a.traffic?.tx ?: "", a.traffic?.rx ?: "",
                     a.categories.joinToString(", ") { report.groupOf[it]?.let { g -> "$g/$it" } ?: it })
-                appendLine(cells.joinToString(" | ", "| ", " |") { it.toString().replace("|", "\\|").replace("\n", " ") })
+                appendLine(cells.joinToString(" | ", "| ", " |") { mdCell(it) })
             }
             if (about.isNotEmpty()) {
                 appendLine()
                 appendLine("## App profile")
                 appendLine()
-                about.forEach { (k, v) -> appendLine("- $k: $v") }
+                about.forEach { (k, v) -> appendLine("- ${mdCell(k)}: ${mdCell(v)}") }
             }
             val records = report.timeline.asSequence().flatMap { e ->
                 ((e.item as? TimelineItem.Segment)?.members ?: listOf(e.item)).asSequence()
@@ -196,7 +199,7 @@ class LogExport(
                     nets.groupBy { it.label }.entries.sortedByDescending { e -> e.value.sumOf { it.connection.count } }
                         .take(MAX_SUMMARY_DESTINATIONS).forEach { (dest, list) ->
                             fun sum(f: (JiumiStore.Connection) -> Long?) = list.mapNotNull { f(it.connection) }.takeIf { it.isNotEmpty() }?.sum() ?: ""
-                            appendLine("| ${dest.replace("|", "\\|")} | ${list.sumOf { it.connection.count }} | ${sum { it.sent }} | " +
+                            appendLine("| ${mdCell(dest)} | ${list.sumOf { it.connection.count }} | ${sum { it.sent }} | " +
                                 "${sum { it.received }} | ${sum { it.sentUnattended }} |")
                         }
                 }
@@ -218,7 +221,7 @@ class LogExport(
                 appendLine("|---|---|---|---|")
                 starts.groupingBy { (key, s) -> Triple(key, s.reason, s.component) }.eachCount().entries
                     .sortedByDescending { it.value }.take(MAX_SUMMARY_STARTS).forEach { (k, count) ->
-                        appendLine("| ${label(k.first)} | ${k.second.ifEmpty { "-" }} | ${k.third.ifEmpty { "-" }} | $count |")
+                        appendLine("| ${mdCell(label(k.first))} | ${mdCell(k.second.ifEmpty { "-" })} | ${mdCell(k.third.ifEmpty { "-" })} | $count |")
                     }
             }
         }

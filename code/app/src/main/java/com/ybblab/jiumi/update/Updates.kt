@@ -122,7 +122,7 @@ class Updates(private val context: Context, private val repository: String = Bui
                         prefs.edit().remove(KEY_MANIFEST).putLong(KEY_CHECKED_AT, System.currentTimeMillis()).apply()
                         return@withContext UpdateCheck.NoRelease
                     }
-                    in 200..299 -> c.inputStream.bufferedReader().use { it.readText() }
+                    in 200..299 -> readBounded(c.inputStream, MAX_MANIFEST_BYTES)
                     else -> throw IOException("HTTP ${c.responseCode}")
                 }
             }
@@ -217,7 +217,20 @@ class Updates(private val context: Context, private val repository: String = Bui
         }
     }
 
+    private fun readBounded(stream: java.io.InputStream, limit: Int): String = stream.use { input ->
+        val out = java.io.ByteArrayOutputStream()
+        val buf = ByteArray(4096)
+        while (true) {
+            val n = input.read(buf)
+            if (n < 0) break
+            if (out.size() + n > limit) throw IOException("manifest too large")
+            out.write(buf, 0, n)
+        }
+        out.toString(Charsets.UTF_8.name())
+    }
+
     private companion object {
+        const val MAX_MANIFEST_BYTES = 64 * 1024
         const val TAG = "Updates"
         const val KEY_AUTO = "auto_check"
         const val KEY_MANIFEST = "manifest"

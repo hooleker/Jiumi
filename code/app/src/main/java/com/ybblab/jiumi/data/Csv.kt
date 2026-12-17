@@ -12,9 +12,13 @@ object Csv {
     fun row(values: List<Any?>): String = values.joinToString(",") { field(it) } + "\r\n"
 
     fun field(value: Any?): String {
-        val text = value?.toString() ?: return ""
+        val raw = value?.toString() ?: return ""
+        val firstNonSpace = raw.firstOrNull { it != ' ' && it != '\r' && it != '\n' }
+        val text = if (value !is Number && firstNonSpace != null && firstNonSpace in FORMULA_PREFIXES) "'$raw" else raw
         return if (text.any { it == ',' || it == '"' || it == '\n' || it == '\r' }) "\"" + text.replace("\"", "\"\"") + "\"" else text
     }
+
+    private val FORMULA_PREFIXES = setOf('=', '+', '-', '@', '\t')
 
     /** Local time with its offset, readable by people and spreadsheets alike ("2026-11-11T09:20:15+08:00"). */
     fun time(t: Long?, zone: ZoneId = ZoneId.systemDefault()): String? =

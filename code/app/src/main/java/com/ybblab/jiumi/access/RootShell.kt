@@ -37,7 +37,8 @@ class RootShell(context: Context) {
         runAsShell(":", AUTH_TIMEOUT_MS)
     }
 
-    @Synchronized fun shell(command: String, timeoutMs: Long): Boolean = runAsShell(command, timeoutMs)
+    @Synchronized fun shell(command: String, timeoutMs: Long, prepareDir: String? = null): Boolean =
+        runAsShell(command, timeoutMs, prepareDir)
 
     /**
      * Runs [command] as root (uid 0) and returns its output, or null when root could not be had.
@@ -68,11 +69,12 @@ class RootShell(context: Context) {
         }
     }
 
-    private fun runAsShell(command: String, timeoutMs: Long): Boolean {
+    private fun runAsShell(command: String, timeoutMs: Long, prepareDir: String? = null): Boolean {
         val shellScript = "printf '%s\\n' $SHELL_READY\n$command"
+        val prepareArgs = if (prepareDir != null) " --prepare ${quote(prepareDir)}" else ""
         val script = "case \"\$(/system/bin/id -u)\" in " +
             "0|2000) printf '%s\\n' $ROOT_GRANTED ;; *) exit 1 ;; esac\n" +
-            "exec ${quote(launcher.absolutePath)} ${quote(shellScript)}"
+            "exec ${quote(launcher.absolutePath)}$prepareArgs ${quote(shellScript)}"
         val process = try {
             ProcessBuilder("su", "-c", script).redirectErrorStream(true).start()
         } catch (error: IOException) {

@@ -235,6 +235,7 @@ object ProbeMain {
                     putInt(ProbeProtocol.EXTRA_PROTOCOL, ProbeProtocol.VERSION)
                     putString(ProbeProtocol.EXTRA_SOURCE, identity.sourcePath)
                     putLong(ProbeProtocol.EXTRA_UPDATED_AT, identity.updatedAt)
+                    putString(ProbeProtocol.EXTRA_TOKEN, service().probeToken)
                 })
             runCatching { context.sendBroadcast(intent) }
                 .onFailure { log("binder offer failed: ${it.javaClass.simpleName}: ${it.message}") }

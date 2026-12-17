@@ -213,8 +213,7 @@ class MainActivity : AppCompatActivity() {
                         onOpenWirelessDebugging = ::openWirelessDebugging, onOpenNetwork = { push("network-adb") },
                         onDone = {
                             preferences.finishSetup()
-                            if (Build.VERSION.SDK_INT >= 33 && !MonitorNotice.allowed(this@MainActivity) &&
-                                controller.access.method.value == com.ybblab.jiumi.access.AccessMethod.NETWORK) {
+                            if (Build.VERSION.SDK_INT >= 33 && !MonitorNotice.allowed(this@MainActivity)) {
                                 com.ybblab.jiumi.ui.requestPermissionOrExplain(
                                     monitorNotificationPermission, Manifest.permission.POST_NOTIFICATIONS)
                             }

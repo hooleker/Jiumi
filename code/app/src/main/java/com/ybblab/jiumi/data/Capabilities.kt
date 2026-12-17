@@ -263,6 +263,44 @@ object Capabilities {
         shell.filter { it.installed && it.pkg !in seen && it.pkg != self && it.uid % 100_000 >= FIRST_APP_ID }
             .map { it.pkg }.distinct()
 
+    /**
+     * Combines freshly read [visible] and hidden ([reported] + [direct]) packages while keeping
+     * previously loaded hidden packages from [previous] when the monitor is briefly unavailable or a
+     * batch read times out. The second element is true only when every hidden package was read fresh.
+     */
+    internal fun mergeAccessPackages(
+        visible: List<PackageInfo>,
+        shell: List<ShellPackage>,
+        reported: List<PackageInfo>,
+        direct: List<PackageInfo>,
+        previous: Map<String, PackageInfo>,
+        self: String,
+        isCounted: (PackageInfo) -> Boolean
+    ): Pair<List<PackageInfo>, Boolean> {
+        val visibleNames = visible.mapTo(HashSet()) { it.packageName }
+        val hidden = hidden(visibleNames, shell, self)
+        if (hidden.isEmpty()) {
+            val retained = if (shell.isEmpty()) {
+                previous.values.filter { it.packageName !in visibleNames && isCounted(it) }
+            } else emptyList()
+            return (visible + retained) to (shell.isNotEmpty() || retained.isEmpty())
+        }
+        val shellUidByPkg = shell.associate { it.pkg to it.uid }
+        val freshHidden = (reported + direct).filter(isCounted).associateBy { it.packageName }
+        val retained = ArrayList<PackageInfo>()
+        var missing = false
+        for (pkg in hidden) {
+            if (pkg in freshHidden) continue
+            missing = true
+            val prev = previous[pkg]
+            val expectedUid = shellUidByPkg[pkg] ?: -1
+            if (prev != null && isCounted(prev) && (expectedUid < 0 || prev.applicationInfo?.uid == expectedUid)) {
+                retained += prev
+            }
+        }
+        return (visible + freshHidden.values + retained) to !missing
+    }
+
     /** The permissions the access pages read: every permission of a group, and those behind the other kinds. */
     fun wantedPermissions(groups: Map<String, String>): Set<String> =
         groups.keys + opPermissions.values + listOf(USE_EXACT_ALARM, INTERNET, BOOT)

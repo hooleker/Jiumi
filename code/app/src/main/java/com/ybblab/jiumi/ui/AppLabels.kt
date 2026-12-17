@@ -5,6 +5,7 @@ package com.ybblab.jiumi.ui
 
 import android.content.Context
 import android.content.pm.PackageManager
+import android.util.LruCache
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.core.graphics.drawable.toBitmap
@@ -16,7 +17,7 @@ import java.util.concurrent.ConcurrentHashMap
 class AppLabels(private val context: Context) {
     private val pm = context.packageManager
     private val labels = ConcurrentHashMap<AppKey, String>()
-    private val icons = ConcurrentHashMap<String, ImageBitmap>()
+    private val icons = LruCache<String, ImageBitmap>(MAX_CACHED_ICONS)
 
     fun label(key: AppKey): String {
         labels[key]?.let { return it }
@@ -47,26 +48,27 @@ class AppLabels(private val context: Context) {
     private companion object {
         const val ROOT_UID = 0
         const val HARDWARE_PREFIX = "android.hardware."
+        const val MAX_CACHED_ICONS = 120
     }
 
     private val missing = ConcurrentHashMap.newKeySet<String>()
 
     /** [pkg]'s icon when it was read already, or is known to have none; never reads the phone. */
-    fun cachedIcon(pkg: String?): ImageBitmap? = pkg?.let { icons[it] }
+    fun cachedIcon(pkg: String?): ImageBitmap? = pkg?.let { icons.get(it) }
 
     /** Whether [pkg]'s icon still has to be read; the read is slow, so it is done off the main thread. */
-    fun iconPending(pkg: String?): Boolean = pkg != null && !icons.containsKey(pkg) && pkg !in missing
+    fun iconPending(pkg: String?): Boolean = pkg != null && icons.get(pkg) == null && pkg !in missing
 
     fun icon(pkg: String?): ImageBitmap? {
         if (pkg == null) return null
-        icons[pkg]?.let { return it }
+        icons.get(pkg)?.let { return it }
         if (pkg in missing) return null
         // An app removed since it was recorded still has its icon in the package manager's records.
         val icon = runCatching {
             val info = pm.getApplicationInfo(pkg, PackageManager.MATCH_UNINSTALLED_PACKAGES)
             pm.getApplicationIcon(info).toBitmap(iconPx, iconPx).asImageBitmap()
         }.getOrNull()
-        if (icon == null) missing += pkg else icons[pkg] = icon
+        if (icon == null) missing += pkg else icons.put(pkg, icon)
         return icon
     }
 

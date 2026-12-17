@@ -119,13 +119,13 @@ object DnsPacket {
         if (query.size < DNS_HEADER) return standard
         var at = DNS_HEADER
         repeat(u16(query, 4)) {
-            val next = readName(query, at)?.second ?: return standard
+            val next = skipName(query, at) ?: return standard
             at = next + 4
             if (at > query.size) return standard
         }
         val nonAdditional = u16(query, 6) + u16(query, 8)
         repeat(nonAdditional + u16(query, 10)) { i ->
-            val next = readName(query, at)?.second ?: return standard
+            val next = skipName(query, at) ?: return standard
             if (next + 10 > query.size) return standard
             if (i >= nonAdditional && u16(query, next) == 41) {
                 val max = mtu - IP_HEADER - UDP_HEADER
@@ -143,7 +143,7 @@ object DnsPacket {
         var end = DNS_HEADER
         var questions = u16(query, 4)
         for (i in 0 until questions) {
-            val next = readName(query, end)?.second
+            val next = skipName(query, end)
             if (next == null || next + 4 > query.size) {
                 end = DNS_HEADER
                 questions = 0
@@ -156,6 +156,22 @@ object DnsPacket {
             put16(this, 4, questions)
             fill(0, 6, DNS_HEADER)
         }
+    }
+
+    fun isQuery(bytes: ByteArray): Boolean = bytes.size >= DNS_HEADER && bytes[2].toInt() and 0x80 == 0
+
+    /** Verifies transaction ID, response flag, and first question (QNAME/QTYPE/QCLASS) match. */
+    fun isAnswerTo(query: ByteArray, response: ByteArray, length: Int): Boolean {
+        if (query.size < DNS_HEADER || length < DNS_HEADER) return false
+        if (response[0] != query[0] || response[1] != query[1] || response[2].toInt() and 0x80 == 0) return false
+        if (u16(query, 4) == 0) return true
+        if (u16(response, 4) == 0) return false
+        val (qName, qEnd) = readName(query, DNS_HEADER, query.size) ?: return false
+        val (rName, rEnd) = readName(response, DNS_HEADER, length) ?: return false
+        if (qEnd + 4 > query.size || rEnd + 4 > length) return false
+        return qName.equals(rName, ignoreCase = true) &&
+            u16(query, qEnd) == u16(response, rEnd) &&
+            u16(query, qEnd + 2) == u16(response, rEnd + 2)
     }
 
     /**
@@ -179,15 +195,22 @@ object DnsPacket {
         var name: String? = null
         var type = 0
         for (i in 0 until questions) {
-            val (n, next) = readName(bytes, at) ?: return null
-            if (next + 4 > bytes.size) return null
-            if (i == 0) { name = n.lowercase(); type = u16(bytes, next) }
-            at = next + 4
+            if (i == 0) {
+                val (n, next) = readName(bytes, at, bytes.size) ?: return null
+                if (next + 4 > bytes.size) return null
+                name = n.lowercase()
+                type = u16(bytes, next)
+                at = next + 4
+            } else {
+                val next = skipName(bytes, at) ?: return null
+                if (next + 4 > bytes.size) return null
+                at = next + 4
+            }
         }
         // Records after the questions are read as far as they are whole.
         val addresses = ArrayList<String>()
         for (i in 0 until answers) {
-            val (_, next) = readName(bytes, at) ?: break
+            val next = skipName(bytes, at) ?: break
             if (next + 10 > bytes.size) break
             val rrType = u16(bytes, next)
             val length = u16(bytes, next + 8)
@@ -201,31 +224,74 @@ object DnsPacket {
         return Message(id, flags and 0x8000 != 0, flags and 0x0200 != 0, flags and 0xF, name, type, addresses)
     }
 
-    /** A name and the offset just past it where it is written; compression pointers are followed. */
-    private fun readName(bytes: ByteArray, start: Int): Pair<String, Int>? {
-        val labels = ArrayList<String>()
+    /** Advances past a wire DNS name without allocating strings; enforces RFC 1035 bounds. */
+    private fun skipName(bytes: ByteArray, start: Int, limit: Int = bytes.size): Int? {
         var at = start
         var end = -1
         var jumps = 0
+        var wireBytes = 0
         while (true) {
-            if (at >= bytes.size) return null
+            if (at < 0 || at >= limit) return null
             val len = bytes[at].toInt() and 0xFF
             when {
-                len == 0 -> { if (end < 0) end = at + 1; break }
+                len == 0 -> {
+                    wireBytes += 1
+                    if (wireBytes > MAX_NAME_WIRE_BYTES) return null
+                    if (end < 0) end = at + 1
+                    return end
+                }
                 len and 0xC0 == 0xC0 -> {
-                    if (at + 1 >= bytes.size || ++jumps > MAX_JUMPS) return null
+                    if (at + 1 >= limit || ++jumps > MAX_JUMPS) return null
                     if (end < 0) end = at + 2
                     at = ((len and 0x3F) shl 8) or (bytes[at + 1].toInt() and 0xFF)
                 }
                 len and 0xC0 != 0 -> return null
                 else -> {
-                    if (at + 1 + len > bytes.size) return null
-                    labels += String(bytes, at + 1, len, Charsets.US_ASCII)
+                    wireBytes += 1 + len
+                    if (wireBytes > MAX_NAME_WIRE_BYTES || at + 1 + len > limit) return null
                     at += 1 + len
                 }
             }
         }
-        return labels.joinToString(".") to end
+    }
+
+    /** A name and the offset just past it where it is written; compression pointers are followed. */
+    private fun readName(bytes: ByteArray, start: Int, limit: Int = bytes.size): Pair<String, Int>? {
+        val out = StringBuilder()
+        var at = start
+        var end = -1
+        var jumps = 0
+        var wireBytes = 0
+        while (true) {
+            if (at < 0 || at >= limit) return null
+            val len = bytes[at].toInt() and 0xFF
+            when {
+                len == 0 -> {
+                    wireBytes += 1
+                    if (wireBytes > MAX_NAME_WIRE_BYTES) return null
+                    if (end < 0) end = at + 1
+                    break
+                }
+                len and 0xC0 == 0xC0 -> {
+                    if (at + 1 >= limit || ++jumps > MAX_JUMPS) return null
+                    if (end < 0) end = at + 2
+                    at = ((len and 0x3F) shl 8) or (bytes[at + 1].toInt() and 0xFF)
+                }
+                len and 0xC0 != 0 -> return null
+                else -> {
+                    wireBytes += 1 + len
+                    if (wireBytes > MAX_NAME_WIRE_BYTES || at + 1 + len > limit) return null
+                    if (out.isNotEmpty()) out.append('.')
+                    for (i in 0 until len) {
+                        val b = bytes[at + 1 + i].toInt() and 0xFF
+                        if (b < 0x20 || b >= 0x7F) return null
+                        out.append(b.toChar())
+                    }
+                    at += 1 + len
+                }
+            }
+        }
+        return out.toString() to end
     }
 
     fun u16(b: ByteArray, at: Int) = ((b[at].toInt() and 0xFF) shl 8) or (b[at + 1].toInt() and 0xFF)
@@ -252,4 +318,5 @@ object DnsPacket {
     private const val PROTO_TCP = 6
     private const val PROTO_UDP = 17
     private const val MAX_JUMPS = 20
+    private const val MAX_NAME_WIRE_BYTES = 255
 }

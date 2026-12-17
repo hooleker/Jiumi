@@ -18,6 +18,7 @@ object ProbeProtocol {
     const val EXTRA_PROTOCOL = "probe_protocol"
     const val EXTRA_SOURCE = "probe_source"
     const val EXTRA_UPDATED_AT = "probe_updated_at"
+    const val EXTRA_TOKEN = "probe_token"
     /** Packages per packagePermissions call, so one answer stays well within a binder transaction. */
     const val MAX_PERMISSION_PACKAGES = 100
 

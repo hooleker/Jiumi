@@ -71,6 +71,13 @@ internal data class NetworkPolicy(
     }
 }
 
+internal data class NetworkRestoreSummary(
+    val applied: Int = 0,
+    val failed: Int = 0,
+    val stale: Int = 0,
+    val monitorMissing: Boolean = false
+)
+
 /** Keeps the user's choices after Android discards its firewall rules at reboot. */
 internal class NetworkManagement(
     context: Context,
@@ -118,15 +125,59 @@ internal class NetworkManagement(
             val current = policy.value
             val app = current.apps[pkg] ?: return@transaction
             if (!current.shouldRestore(app, currentBoot) || connectedProbe() != service) return@transaction
-            val result = call(service, app.key, "networkDeny", app.installedAt, expert = app.expert)
-            val updated = result?.let { verifiedApp(app.key, true, it, app.expert) }
-            val saved = when {
-                result?.optBoolean("stale") == true -> save(current.withRestriction(app, blocked = false))
-                updated != null -> save(current.withRestriction(updated, blocked = true))
-                else -> false
+            reapplyOne(service, current, app, expert = app.expert)
+        }
+    }
+
+    /** Manually reapplies every restriction in the list, regardless of boot count or prior failures. */
+    suspend fun restoreAllNow(service: IProbeService, expertMode: Boolean): NetworkRestoreSummary {
+        var applied = 0
+        var failed = 0
+        var stale = 0
+        for (pkg in policy.value.apps.keys) {
+            when (transaction {
+                val current = policy.value
+                val app = current.apps[pkg] ?: return@transaction null
+                if (connectedProbe() != service) return@transaction false
+                reapplyOne(service, current, app, expert = app.expert || expertMode)
+            }) {
+                ReapplyOutcome.APPLIED -> applied++
+                ReapplyOutcome.STALE -> stale++
+                ReapplyOutcome.FAILED, false -> failed++
+                null -> Unit
             }
-            if (!saved) {
-                policy.value = current.copy(restoreFailures = current.restoreFailures + pkg)
+        }
+        return NetworkRestoreSummary(applied = applied, failed = failed, stale = stale)
+    }
+
+    private enum class ReapplyOutcome { APPLIED, STALE, FAILED }
+
+    private fun reapplyOne(
+        service: IProbeService,
+        current: NetworkPolicy,
+        app: ManagedNetworkApp,
+        expert: Boolean
+    ): ReapplyOutcome {
+        val result = call(service, app.key, "networkDeny", app.installedAt, expert = expert)
+        val updated = result?.let { verifiedApp(app.key, true, it, expert) }
+        return when {
+            result?.optBoolean("stale") == true -> {
+                if (save(current.withRestriction(app, blocked = false))) ReapplyOutcome.STALE
+                else {
+                    policy.value = current.copy(restoreFailures = current.restoreFailures + app.pkg)
+                    ReapplyOutcome.FAILED
+                }
+            }
+            updated != null -> {
+                if (save(current.withRestriction(updated, blocked = true))) ReapplyOutcome.APPLIED
+                else {
+                    policy.value = current.copy(restoreFailures = current.restoreFailures + app.pkg)
+                    ReapplyOutcome.FAILED
+                }
+            }
+            else -> {
+                policy.value = current.copy(restoreFailures = current.restoreFailures + app.pkg)
+                ReapplyOutcome.FAILED
             }
         }
     }

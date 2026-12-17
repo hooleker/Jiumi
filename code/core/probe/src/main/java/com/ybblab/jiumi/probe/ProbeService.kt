@@ -30,6 +30,8 @@ internal class ProbeService(
     private val startedAt = SystemClock.elapsedRealtime()
     private val mainHandler = Handler(Looper.getMainLooper())
     private val configFile = File(dataDirectory, "config.json")
+    @Volatile var probeToken: String = ""
+        private set
     @Volatile private var attachedToken: IBinder? = null
     @Volatile private var watchedOps: Set<String> = emptySet()
 
@@ -71,6 +73,7 @@ internal class ProbeService(
     }
 
     private fun apply(config: JSONObject) {
+        config.optString("probeToken").takeIf { it.isNotEmpty() }?.let { probeToken = it }
         spool.exclusions = MonitoringExclusions.parse(config.optJSONArray("exclusions"))
         // 0 keeps everything until the app reads it, short of filling the phone.
         config.optJSONObject("spool")?.let { spool.limitBytes = it.optLong("limitMb", 256) * 1024 * 1024 }
@@ -149,10 +152,20 @@ internal class ProbeService(
             } else {
                 checkNotNull(historySnapshot?.takeIf { it.since == sinceTime }?.slots) { "Missing AppOps snapshot" }
             }
+            if (skip >= slots.length()) {
+                historySnapshot = null
+                return "[]"
+            }
             val page = org.json.JSONArray()
-            val end = minOf(slots.length(), skip + max.coerceIn(1, MAX_HISTORY_SLOTS))
-            for (i in skip until end) page.put(slots.get(i))
-            if (end == slots.length() && page.length() < max) historySnapshot = null
+            val limit = minOf(slots.length(), skip + max.coerceIn(1, MAX_HISTORY_SLOTS))
+            var chars = 2
+            for (i in skip until limit) {
+                val item = slots.get(i)
+                val size = item.toString().length + 1
+                if (page.length() > 0 && chars + size > MAX_HISTORY_PAGE_CHARS) break
+                page.put(item)
+                chars += size
+            }
             return page.toString()
         }
     }
@@ -249,6 +262,10 @@ internal class ProbeService(
             .put("pid", Process.myPid())
             .put("context", ProbeMain.selinuxContext())
             .put("uptimeMs", SystemClock.elapsedRealtime() - startedAt)
+            .put("spoolBytes", spool.sizeBytes())
+            .put("spoolSeq", spool.lastSequence())
+            .put("spoolWriteFailures", spool.writeFailureCount)
+            .apply { spool.lastWriteError?.let { put("spoolLastError", it) } }
             .put("log", text)
             .toString()
     }
@@ -264,9 +281,15 @@ internal class ProbeService(
         stopPartial?.let { return it }
         stopping = true
         accessWatcher.finishRecording()
-        val traceIncomplete = tracer.finishRecording()
-        val connectionsIncomplete = connectionWatcher.finishRecording()
-        finishEventLog()
+        val traceIncomplete = runCatching { tracer.finishRecording() }.onFailure {
+            ProbeMain.log("perfetto finish failed: ${it.javaClass.simpleName}: ${it.message}")
+        }.getOrDefault(true)
+        val connectionsIncomplete = runCatching { connectionWatcher.finishRecording() }.onFailure {
+            ProbeMain.log("connections finish failed: ${it.javaClass.simpleName}: ${it.message}")
+        }.getOrDefault(true)
+        runCatching { finishEventLog() }.onFailure {
+            ProbeMain.log("event log finish failed: ${it.javaClass.simpleName}: ${it.message}")
+        }
         val partial = traceIncomplete || connectionsIncomplete
         val reason = if (partial) ProbeProtocol.STOP_PARTIAL_TRACE else "requested"
         spool.append(JSONObject().put("kind", "monitor").put("state", "stop").put("reason", reason)
@@ -279,7 +302,10 @@ internal class ProbeService(
     }
 
     override fun shutdown() {
-        finishRecording()
+        enforceOwner()
+        runCatching { finishRecording() }.onFailure {
+            ProbeMain.log("shutdown finishRecording failed: ${it.javaClass.simpleName}: ${it.message}")
+        }
         mainHandler.postDelayed({ ProbeMain.exit(0, "shutdown requested") }, 100)
     }
 
@@ -629,6 +655,7 @@ internal class ProbeService(
         const val MAX_EVENTS_PER_READ = 500
         const val MAX_HISTORY_PER_READ = 2_000
         const val MAX_HISTORY_SLOTS = 8
+        const val MAX_HISTORY_PAGE_CHARS = 180_000
         const val FIRST_MAKER_OP = 1_000
         const val PER_USER_RANGE = 100_000
         const val MAX_OUTPUT = 2_000

@@ -28,14 +28,17 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.material3.Icon
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import kotlinx.coroutines.launch
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -300,6 +303,11 @@ internal fun SettingsSectionScreen(
                 }
                 SettingsSection.MONITORING -> {
                     item {
+                        val context = LocalContext.current
+                        val scope = rememberCoroutineScope()
+                        var copying by remember { mutableStateOf(false) }
+                        val copyLabel = stringResource(R.string.monitor_copy_diagnostics)
+                        val copied = stringResource(R.string.monitor_diagnostics_copied)
                         Card {
                             val failed = state.problem != null && !state.running && state.busy == null
                             ListRow(stringResource(R.string.row_service), leading = { IconTile(JiumiIcons.Shield) }) {
@@ -314,8 +322,26 @@ internal fun SettingsSectionScreen(
                                     else -> stringResource(R.string.hero_idle)
                                 }, color = if (failed) StatusWarning else MaterialTheme.colorScheme.onSurfaceVariant)
                             }
+                            InsetDivider()
+                            ListRow(
+                                copyLabel,
+                                leading = { IconTile(JiumiIcons.FileText) },
+                                onClick = if (!copying) ({
+                                    copying = true
+                                    scope.launch {
+                                        try {
+                                            copyToClipboard(context, copyLabel, controller.monitorDiagnostics(), copied)
+                                        } finally {
+                                            copying = false
+                                        }
+                                    }
+                                }) else null
+                            ) {
+                                if (copying) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                            }
                         }
                         if (state.problem != null && !state.running && state.busy == null) statusMessage(state)?.let { GroupFooter(it, warning = true) }
+                        GroupFooter(stringResource(R.string.monitor_diagnostics_desc))
                     }
                     item {
                         val exclusions by controller.monitoringExclusions.collectAsStateWithLifecycle()
@@ -618,7 +644,9 @@ private fun NoticeRows(notices: MonitorController.Notices, controller: MonitorCo
     Card {
         ListRow(stringResource(R.string.settings_notice_persistent), leading = { IconTile(JiumiIcons.Notifications) },
             onClick = { if (!allowed) openSettings() else controller.setNoticePersistent(!notices.persistent) }) {
-            JiumiSwitch(notices.persistent) { controller.setNoticePersistent(it) }
+            JiumiSwitch(notices.persistent) {
+                if (!allowed && it) openSettings() else controller.setNoticePersistent(it)
+            }
         }
         if (notices.persistent) {
             InsetDivider()

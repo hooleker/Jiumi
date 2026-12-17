@@ -99,8 +99,21 @@ internal fun AppProfileScreen(controller: MonitorController, labels: AppLabels, 
                     InsetDivider(start = 16.dp)
                     Fact(stringResource(R.string.profile_updated), shortDateTime(p.updatedAt))
                     InsetDivider(start = 16.dp)
+                    val installerName = p.installer?.let { labels.label(AppKey(0, it)) }
+                    Fact(stringResource(R.string.profile_installer), installerName ?: "—",
+                        p.installer?.takeIf { it != installerName })
+                    InsetDivider(start = 16.dp)
                     Fact(stringResource(R.string.profile_apk_size), p.apkBytes?.let { formatBytes(it) } ?: "—",
                         stringResource(R.string.profile_splits, p.splits).takeIf { p.splits > 0 })
+                    InsetDivider(start = 16.dp)
+                    Fact(
+                        stringResource(R.string.profile_storage),
+                        p.storage?.let { formatBytes(it.totalBytes) } ?: "—",
+                        p.storage?.let {
+                            stringResource(R.string.profile_storage_breakdown,
+                                formatBytes(it.appBytes), formatBytes(it.dataBytes), formatBytes(it.cacheBytes))
+                        }
+                    )
                     InsetDivider(start = 16.dp)
                     Fact(stringResource(R.string.profile_cleartext),
                         stringResource(if (p.cleartextTraffic) R.string.profile_allowed else R.string.profile_not_allowed))
@@ -114,6 +127,23 @@ internal fun AppProfileScreen(controller: MonitorController, labels: AppLabels, 
                     }
                 }
                 GroupFooter(stringResource(R.string.profile_target_sdk_desc))
+            }
+            if (p.sourceDir != null || p.dataDir != null || p.externalDataDir != null) item(key = "paths") {
+                val paths = listOfNotNull(
+                    p.sourceDir?.let { stringResource(R.string.profile_apk_path) to it },
+                    p.dataDir?.let { stringResource(R.string.profile_data_path) to it },
+                    p.externalDataDir?.let { stringResource(R.string.profile_external_data_path) to it }
+                )
+                Section(stringResource(R.string.profile_paths))
+                Card {
+                    paths.forEachIndexed { i, (label, path) ->
+                        if (i > 0) InsetDivider(start = 16.dp)
+                        ListRow(label, onClick = { copy(path) }, extra = {
+                            Text(path, style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 2.dp))
+                        })
+                    }
+                }
             }
             item(key = "signing") {
                 Section(stringResource(R.string.profile_signing))

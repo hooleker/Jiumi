@@ -46,12 +46,11 @@ class AirAdbKey private constructor(
     val sslContext: SSLContext by lazy { createSslContext() }
 
     fun signToken(token: ByteArray): ByteArray {
+        require(token.size == ADB_TOKEN_SIZE) { "ADB auth token must be $ADB_TOKEN_SIZE bytes, got ${token.size}" }
         val digestInfo = byteArrayOf(
             0x30, 0x21, 0x30, 0x09, 0x06, 0x05, 0x2b, 0x0e,
             0x03, 0x02, 0x1a, 0x05, 0x00, 0x04, 0x14
         )
-        val maxTokenSize = KEY_LENGTH_BYTES - digestInfo.size - 3
-        require(token.size <= maxTokenSize) { "ADB auth token too large: ${token.size} bytes" }
         val payload = digestInfo + token
         val block = ByteArray(KEY_LENGTH_BYTES)
         block[0] = 0
@@ -111,6 +110,7 @@ class AirAdbKey private constructor(
     }
 
     companion object {
+        private const val ADB_TOKEN_SIZE = 20
         private const val KEY_LENGTH_BITS = 2048
         private const val KEY_LENGTH_BYTES = KEY_LENGTH_BITS / 8
         private const val KEY_LENGTH_WORDS = KEY_LENGTH_BYTES / 4

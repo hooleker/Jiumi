@@ -25,7 +25,7 @@ class NetworkAdb(
     private val log: PairingLog
 ) {
     sealed interface Result {
-        data class Ready(val port: Int) : Result
+        data class Ready(val port: Int, val root: Boolean = false) : Result
         data class NeedsAuthorization(val port: Int) : Result
         data object Unavailable : Result
         data object WrongIdentity : Result
@@ -50,7 +50,7 @@ class NetworkAdb(
     suspend fun use(
         port: Int? = null,
         allowAuthorization: Boolean = false,
-        onShell: (AirAdbClient) -> Unit = {}
+        onShell: (AirAdbClient, Boolean) -> Unit = { _, _ -> }
     ): Result = withContext(Dispatchers.IO) {
         require(port == null || port in 1..65535)
         require(!allowAuthorization || port != null)
@@ -71,9 +71,9 @@ class NetworkAdb(
                 if (!tried.add(candidate)) return null
                 val client = AirAdbClient("127.0.0.1", candidate, key, allowAuthorization, legacyOnly = true)
                 client.use {
-                    try {
+                    val identity = try {
                         it.connect()
-                        if (it.shell("id -u").uid != AdbShellResult.ANDROID_SHELL_UID) return Result.WrongIdentity
+                        it.shell("id -u")
                     } catch (error: AirAdbAuthorizationException) {
                         return Result.NeedsAuthorization(candidate)
                     } catch (error: CancellationException) {
@@ -82,10 +82,12 @@ class NetworkAdb(
                         log.event("network ADB port $candidate unavailable: ${error.javaClass.simpleName}")
                         return Result.Unavailable
                     }
+                    if (!identity.isSupportedUid) return Result.WrongIdentity
+                    val root = identity.uid == AdbShellResult.ANDROID_ROOT_UID
                     ensureActive()
-                    log.event("network ADB verified shell port=$candidate")
-                    onShell(it)
-                    return Result.Ready(candidate)
+                    log.event("network ADB verified shell port=$candidate uid=${identity.uid}")
+                    onShell(it, root)
+                    return Result.Ready(candidate, root)
                 }
             }
 

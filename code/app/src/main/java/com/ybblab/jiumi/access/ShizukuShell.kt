@@ -15,6 +15,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
 import rikka.shizuku.Shizuku
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -98,7 +99,11 @@ class ShizukuShell(private val context: Context) {
                     authorized = supported && Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED,
                     permissionBlocked = supported && Shizuku.shouldShowRequestPermissionRationale())
             }
-        }.getOrElse { ShizukuState(installed = installed) }
+        }.getOrElse { error ->
+            lastDiagnostic = "refresh failed: ${error.javaClass.simpleName}: ${error.message.orEmpty().take(160)}"
+            Log.w(TAG, "Shizuku refresh failed: ${error.javaClass.simpleName}")
+            ShizukuState(installed = installed)
+        }
         _state.value = next
         return next
     }
@@ -108,37 +113,56 @@ class ShizukuShell(private val context: Context) {
         val current = refresh()
         if (current.ready) return true
         if (!current.canRequestPermission) return false
-        return suspendCancellableCoroutine { continuation ->
-            lateinit var listener: Shizuku.OnRequestPermissionResultListener
-            listener = Shizuku.OnRequestPermissionResultListener { code, result ->
-                if (code == REQUEST_CODE) {
+        val granted = withTimeoutOrNull(AUTH_TIMEOUT_MS) {
+            suspendCancellableCoroutine { continuation ->
+                lateinit var listener: Shizuku.OnRequestPermissionResultListener
+                listener = Shizuku.OnRequestPermissionResultListener { code, result ->
+                    if (code == REQUEST_CODE) {
+                        Shizuku.removeRequestPermissionResultListener(listener)
+                        refresh()
+                        if (continuation.isActive) continuation.resume(result == PackageManager.PERMISSION_GRANTED)
+                    }
+                }
+                Shizuku.addRequestPermissionResultListener(listener)
+                continuation.invokeOnCancellation { Shizuku.removeRequestPermissionResultListener(listener) }
+                try {
+                    Shizuku.requestPermission(REQUEST_CODE)
+                } catch (error: Exception) {
                     Shizuku.removeRequestPermissionResultListener(listener)
-                    refresh()
-                    if (continuation.isActive) continuation.resume(result == PackageManager.PERMISSION_GRANTED)
+                    lastDiagnostic = "requestPermission failed: ${error.javaClass.simpleName}: ${error.message.orEmpty().take(160)}"
+                    Log.w(TAG, "Shizuku requestPermission failed: ${error.javaClass.simpleName}")
+                    if (continuation.isActive) continuation.resume(false)
                 }
             }
-            Shizuku.addRequestPermissionResultListener(listener)
-            continuation.invokeOnCancellation { Shizuku.removeRequestPermissionResultListener(listener) }
-            try { Shizuku.requestPermission(REQUEST_CODE) } catch (_: Exception) {
-                Shizuku.removeRequestPermissionResultListener(listener)
-                if (continuation.isActive) continuation.resume(false)
-            }
         }
+        if (granted == null) {
+            lastDiagnostic = "requestPermission timed out after ${AUTH_TIMEOUT_MS}ms"
+            Log.w(TAG, "Shizuku permission dialog did not answer within ${AUTH_TIMEOUT_MS}ms")
+            return refresh().authorized
+        }
+        if (granted) lastDiagnostic = null
+        return granted
     }
 
+    private val execLock = Any()
+
     /** Runs [command] as shell, switching from root first if Shizuku runs as root. */
-    internal fun shell(command: String, timeoutMs: Long): Result {
+    internal fun shell(command: String, timeoutMs: Long): Result = synchronized(execLock) {
         val state = refresh()
         state.unavailable?.let { return Result.Failed(it) }
         val asShell = if (state.root) "exec ${quote(launcher.absolutePath)} ${quote(command)}" else command
-        return execute(asShell, timeoutMs)
+        execute(asShell, timeoutMs)
     }
 
-    /** Runs [command] as root. Completed commands keep their output for package-state verification. */
-    internal fun asRoot(command: String, timeoutMs: Long): RootCommandResult? {
+    /** Runs [command] as root, releasing the helper process immediately afterward so it never lingers. */
+    internal fun asRoot(command: String, timeoutMs: Long): RootCommandResult? = synchronized(execLock) {
         val state = refresh()
         if (!state.ready || !state.root) return null
-        return (execute(command, timeoutMs) as? Result.Completed)?.let { RootCommandResult(it.exitCode, it.output) }
+        try {
+            (execute(command, timeoutMs) as? Result.Completed)?.let { RootCommandResult(it.exitCode, it.output) }
+        } finally {
+            release()
+        }
     }
 
     private fun execute(command: String, timeoutMs: Long): Result {
@@ -210,7 +234,7 @@ class ShizukuShell(private val context: Context) {
     }
 
     /** Ends the helper process; the monitor it started runs on by itself. */
-    fun release() {
+    fun release() = synchronized(bindLock) {
         generation.incrementAndGet()
         service = null
         val callback = connection
@@ -243,6 +267,7 @@ class ShizukuShell(private val context: Context) {
         private const val ROOT_UID = 0
         private const val MIN_VERSION = 12
         private const val REQUEST_CODE = 4096
+        private const val AUTH_TIMEOUT_MS = 30_000L
         private const val BIND_TIMEOUT_S = 10L
     }
 }

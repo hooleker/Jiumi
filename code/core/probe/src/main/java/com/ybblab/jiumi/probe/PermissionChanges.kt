@@ -21,6 +21,16 @@ internal fun permissionGrant(
     return Grant(name, allowed, editable, role)
 }
 
+/** Order foreground permissions before background ones on grant, and the reverse on revoke. */
+fun orderPermissions(names: Iterable<String>, allow: Boolean): List<String> = names.sortedBy { name ->
+    val order = when (name) {
+        "android.permission.ACCESS_COARSE_LOCATION" -> -1
+        "android.permission.ACCESS_BACKGROUND_LOCATION", "android.permission.BODY_SENSORS_BACKGROUND" -> 1
+        else -> 0
+    }
+    if (allow) order else -order
+}
+
 /** Match the displayed selection against the current grants for this installation. */
 internal class PermissionChanges(rows: List<Grant>, action: String, names: String, owned: Set<String>) {
     val allow = action == "allow" || action == "restoreAll"
@@ -34,14 +44,7 @@ internal class PermissionChanges(rows: List<Grant>, action: String, names: Strin
     }
 
     // Grant foreground access before background access, and revoke in the opposite order.
-    val writes = selected.filter { it.allowed != allow }.map { it.name }.sortedBy { name ->
-        val order = when (name) {
-            "android.permission.ACCESS_COARSE_LOCATION" -> -1
-            "android.permission.ACCESS_BACKGROUND_LOCATION", "android.permission.BODY_SENSORS_BACKGROUND" -> 1
-            else -> 0
-        }
-        if (allow) order else -order
-    }
+    val writes = orderPermissions(selected.filter { it.allowed != allow }.map { it.name }, allow)
 
     fun failed(after: List<Grant>): List<String> {
         val targets = selected.map { it.name }

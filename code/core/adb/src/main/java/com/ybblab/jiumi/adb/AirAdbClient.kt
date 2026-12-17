@@ -121,6 +121,9 @@ class AirAdbClient(
             when (message.command) {
                 A_OKAY -> accepted = true
                 A_WRTE -> {
+                    check(output.size() + message.payload.size <= MAX_SERVICE_RESPONSE_BYTES) {
+                        "ADB service response exceeded limit"
+                    }
                     output.write(message.payload)
                     writeMessage(A_OKAY, localId, message.arg0, null)
                 }
@@ -235,6 +238,7 @@ class AirAdbClient(
         // 10s covers every legitimate read while bounding a half-dead connection to seconds instead of minutes.
         // Hot paths such as screenshots and injection have tighter wrapper timeouts (8s/15s); this is the floor for every read path.
         const val READ_TIMEOUT_MS = 10_000
+        private const val MAX_SERVICE_RESPONSE_BYTES = 16 * 1024 * 1024
 
         fun String.adbPayload(): ByteArray = toByteArray(Charsets.UTF_8) + 0.toByte()
 
@@ -249,8 +253,10 @@ class AirAdbClient(
 /** Output and exit code from a completed ADB shell command. */
 data class AdbShellResult(val output: String, val exitCode: Int) {
     internal val uid: Int? get() = output.trim().toIntOrNull()?.takeIf { exitCode == 0 && it >= 0 }
+    internal val isSupportedUid: Boolean get() = uid == ANDROID_SHELL_UID || uid == ANDROID_ROOT_UID
 
     internal companion object {
+        const val ANDROID_ROOT_UID = 0
         const val ANDROID_SHELL_UID = 2000
     }
 }

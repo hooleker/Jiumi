@@ -35,6 +35,7 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Icon
@@ -62,6 +63,8 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 import com.ybblab.jiumi.ui.theme.Ink
 import com.ybblab.jiumi.MonitorController
@@ -107,7 +110,8 @@ internal enum class AppGroup(val label: Int, val source: AppSource?, val tint: C
 @Composable
 fun AppsScreen(controller: MonitorController, preferences: AppPreferences, labels: AppLabels,
                onOpenApp: (AppKey) -> Unit, onOpenModule: (String) -> Unit) {
-    val state by controller.state.collectAsStateWithLifecycle()
+    val running by remember(controller) { controller.state.map { it.running }.distinctUntilChanged() }
+        .collectAsStateWithLifecycle(initialValue = false)
     val appsVersion by controller.appsVersion.collectAsStateWithLifecycle()
     val sorts by preferences.appSorts.collectAsStateWithLifecycle()
     var filter by rememberSaveable { mutableStateOf(AppList.ALL.name) }
@@ -115,7 +119,7 @@ fun AppsScreen(controller: MonitorController, preferences: AppPreferences, label
     // Read again when app inventory or management state changes. The phone's own list comes first
     // and at once (the last one shown, before that); the monitor's, which fills in apps some
     // phones hide, follows only when it is due, since it costs a round of shell commands.
-    val apps by produceState(lastListed, appsVersion, state.running) {
+    val apps by produceState(lastListed, appsVersion, running) {
         suspend fun named(list: List<ListedApp>) = withContext(Dispatchers.IO) {
             list.map { it to (it.backup?.label ?: if (it.uid >= 0) labels.label(AppKey(it.uid, it.pkg)) else it.pkg) }
         }
@@ -230,14 +234,12 @@ fun AppsScreen(controller: MonitorController, preferences: AppPreferences, label
                     GroupTitle(stringResource(group.label) + " · " + formatCount(list.size.toLong()))
                 }
             }
-            list.forEachIndexed { index, (app, name) ->
-                item(key = "${if (app.module) "apex" else "app"}-${app.pkg}") {
-                    val timeText = if (sort == AppSort.NAME) null else chosen.timeOf(app)?.let { shortDateTime(it) }
-                    AppListRow(controller, labels, app, name, first = index == 0, last = index == list.lastIndex,
-                        timeText = timeText,
-                        onClick = { if (app.module) onOpenModule(app.pkg) else onOpenApp(AppKey(app.uid, app.pkg)) }) {
-                        Chevron()
-                    }
+            itemsIndexed(list, key = { _, (app, _) -> "${if (app.module) "apex" else "app"}-${app.pkg}" }) { index, (app, name) ->
+                val timeText = if (sort == AppSort.NAME) null else chosen.timeOf(app)?.let { shortDateTime(it) }
+                AppListRow(controller, labels, app, name, first = index == 0, last = index == list.lastIndex,
+                    timeText = timeText,
+                    onClick = { if (app.module) onOpenModule(app.pkg) else onOpenApp(AppKey(app.uid, app.pkg)) }) {
+                    Chevron()
                 }
             }
             item(key = "gap-$group") { Spacer(Modifier.height(16.dp)) }

@@ -63,8 +63,11 @@ import java.util.concurrent.atomic.AtomicInteger
  * the process; a restored route whose record is gone returns to the list.
  */
 object OpenedLogs {
+    private const val MAX_ENTRIES = 24
     private val next = AtomicInteger()
-    private val entries = HashMap<Int, LogEntry>()
+    private val entries = object : LinkedHashMap<Int, LogEntry>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, LogEntry>?): Boolean = size > MAX_ENTRIES
+    }
 
     @Synchronized fun put(entry: LogEntry): Int = next.incrementAndGet().also { entries[it] = entry }
     @Synchronized fun get(id: Int): LogEntry? = entries[id]

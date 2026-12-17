@@ -237,6 +237,8 @@ internal class PermissionEditor(private val request: suspend (String, String) ->
         private set
     var failed by mutableStateOf(emptySet<String>())
         private set
+    var denied by mutableStateOf(false)
+        private set
     var partial by mutableStateOf<Pair<Int, Int>?>(null)
         private set
 
@@ -247,6 +249,8 @@ internal class PermissionEditor(private val request: suspend (String, String) ->
     var opPending by mutableStateOf(emptyMap<String, Boolean>())
         private set
     var opFailed by mutableStateOf(emptySet<String>())
+        private set
+    var opDenied by mutableStateOf(false)
         private set
 
     private fun accept(answer: JSONObject?) {
@@ -273,7 +277,9 @@ internal class PermissionEditor(private val request: suspend (String, String) ->
         opsLock = "loading"
         writes.withLock { accept(request("permissions", "")) }
         failed = emptySet()
+        denied = false
         opFailed = emptySet()
+        opDenied = false
         partial = null
         if (lock.isNotEmpty() && lock != "shared" && lock != "protected") {
             opsLock = lock
@@ -318,6 +324,7 @@ internal class PermissionEditor(private val request: suspend (String, String) ->
         batch = name == null
         pending = pending + targets.associateWith { allow }
         failed = failed - targets
+        denied = false
         partial = null
         try {
             writes.withLock {
@@ -328,6 +335,7 @@ internal class PermissionEditor(private val request: suspend (String, String) ->
                 if (lock.isNotEmpty() || answer == null) return
                 val missed = answer.strings("failed").toSet() + targets.filter { grants[it]?.allowed != allow }
                 failed = failed + missed
+                if (missed.isNotEmpty() && answer.optBoolean("denied")) denied = true
                 if (name == null && missed.isNotEmpty()) partial = answer.optInt("changed") to missed.size
             }
         } finally {
@@ -341,6 +349,7 @@ internal class PermissionEditor(private val request: suspend (String, String) ->
         val started = generation
         opPending = opPending + (op to allow)
         opFailed = opFailed - op
+        opDenied = false
         try {
             writes.withLock {
                 if (started != generation || opsLock.isNotEmpty()) return
@@ -350,7 +359,10 @@ internal class PermissionEditor(private val request: suspend (String, String) ->
                 opsLock = result?.optString("lock").orEmpty().ifEmpty { if (row == null) "unknown" else "" }
                 if (row == null) return
                 ops = ops + (op to row)
-                if (op in result.strings("failed") || row.opt("allowed") != allow) opFailed = opFailed + op
+                if (op in result.strings("failed") || row.opt("allowed") != allow) {
+                    opFailed = opFailed + op
+                    if (result.optBoolean("denied")) opDenied = true
+                }
             }
         } finally {
             opPending = opPending - op
@@ -488,6 +500,9 @@ private fun AppPermissions(controller: MonitorController, labels: AppLabels, key
             editor.partial?.let { (changed, failed) ->
                 GroupFooter(stringResource(R.string.access_partial_result, changed, failed), warning = true)
             }
+            if (editor.denied) {
+                GroupFooter(stringResource(R.string.access_permission_denied_hint), warning = true)
+            }
             if (editor.offerRestore) ActionText(stringResource(R.string.access_restore_remaining, editor.restorable), active) {
                 change(null, true)
             }
@@ -576,6 +591,9 @@ private fun OpsGroup(editor: PermissionEditor, rules: List<OpRule>, retry: () ->
                 else TrailingValue(stringResource(if (allowed) R.string.access_fixed_allowed else R.string.access_fixed_denied))
             }
         }
+    }
+    if (editor.opDenied) {
+        GroupFooter(stringResource(R.string.access_permission_denied_hint), warning = true)
     }
     GroupFooter(stringResource(R.string.access_ops_note))
 }
