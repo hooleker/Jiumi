@@ -4,6 +4,13 @@ Notable changes to Jiumi, newest first. The English in-app update notes come fro
 Chinese in-app notes are supplied when preparing the release.
 Versions follow [Semantic Versioning](https://semver.org).
 
+## [0.9.3] - 2026-12-17
+
+- Fixed permission toggles failing or snapping back on some devices, with Root fallback support and clearer ROM restriction hints.
+- Faster permission switching and list refreshes with less UI stutter, and fixed the manageable app list occasionally shrinking when using USB fallback without Wi-Fi.
+- Added an always-visible "Restore all restrictions in one tap" action with guidance and per-app failure details in the Network Restrictions list after reboot.
+- Fixed domain-logging VPN staying active after stopping monitoring, Root adbd probe startup failures, and unclear network ADB error prompts, along with Android 11–17 compatibility and security hardening.
+
 ## [0.9.2] - 2026-12-13
 
 - If Android blocks disabling or uninstalling an app, you can try suspending it or restrict its network access, background activity, or notifications. Restrictions added by Jiumi can be undone.
