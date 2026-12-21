@@ -4,12 +4,21 @@ Notable changes to Jiumi, newest first. The English in-app update notes come fro
 Chinese in-app notes are supplied when preparing the release.
 Versions follow [Semantic Versioning](https://semver.org).
 
+## [0.9.4] - 2026-12-21
+
+- Identify more accessibility requests, including screenshots, gestures and interactions with on-screen elements.
+- Reduce misclassification and double counting in privacy records.
+- Clarify clipboard access status and refresh background restrictions when you return to the page.
+- Improve wireless debugging connection reliability.
+- Fix a problem that could lose recent records when monitoring stopped.
+
 ## [0.9.3] - 2026-12-17
 
 - Fixed permission toggles failing or snapping back on some devices, with Root fallback support and clearer ROM restriction hints.
 - Faster permission switching and list refreshes with less UI stutter, and fixed the manageable app list occasionally shrinking when using USB fallback without Wi-Fi.
 - Added an always-visible "Restore all restrictions in one tap" action with guidance and per-app failure details in the Network Restrictions list after reboot.
-- Fixed domain-logging VPN staying active after stopping monitoring, Root adbd probe startup failures, and unclear network ADB error prompts, along with Android 11–17 compatibility and security hardening.
+- Fixed Root adbd probe startup failures and clarified network ADB connection errors. Improved compatibility and security on Android 11–17.
+- Domain logging runs independently. Stopping monitoring leaves Jiumi’s VPN active if domain logging is enabled. To stop it, turn off domain logging in Settings.
 
 ## [0.9.2] - 2026-12-13
 
