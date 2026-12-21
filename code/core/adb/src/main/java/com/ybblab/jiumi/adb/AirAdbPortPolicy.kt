@@ -23,3 +23,21 @@ internal fun readAdbPortProperty(name: String): Int? = runCatching {
         it.readText().trim().toIntOrNull()?.takeIf { port -> port in 1..65535 }
     }
 }.getOrNull()
+
+/** A stale advertisement must not consume the chance to use a later endpoint. */
+internal suspend fun <T> tryDiscoveredEndpoints(
+    firstBatch: List<T>,
+    nextBatch: suspend () -> List<T>?,
+    mayContinue: () -> Boolean,
+    attempt: suspend (T) -> Boolean,
+): Boolean {
+    val tried = HashSet<T>()
+    var batch = firstBatch
+    while (true) {
+        for (endpoint in batch) {
+            if (tried.add(endpoint) && attempt(endpoint)) return true
+        }
+        if (!mayContinue()) return false
+        batch = nextBatch() ?: return false
+    }
+}

@@ -136,6 +136,14 @@
       "icon": "eye",
       "categories": [
         "accessibility",
+        "accessibility_window_query",
+        "accessibility_query",
+        "accessibility_system_query",
+        "accessibility_node_action",
+        "accessibility_gesture",
+        "accessibility_system_action",
+        "accessibility_settings",
+        "accessibility_screenshot",
         "vpn",
         "overlay"
       ]
@@ -645,6 +653,95 @@
       "ops": [
         "android:access_accessibility"
       ]
+    },
+    {
+      "id": "accessibility_window_query",
+      "calls": [
+        "IAccessibilityServiceConnection.getWindow",
+        "IAccessibilityServiceConnection.getWindows"
+      ],
+      "recordedAs": [
+        "accessibility"
+      ],
+      "preferCall": true
+    },
+    {
+      "id": "accessibility_query",
+      "calls": [
+        "IAccessibilityServiceConnection.findAccessibilityNodeInfoByAccessibilityId",
+        "IAccessibilityServiceConnection.findAccessibilityNodeInfosByText",
+        "IAccessibilityServiceConnection.findAccessibilityNodeInfosByViewId",
+        "IAccessibilityServiceConnection.findFocus",
+        "IAccessibilityServiceConnection.focusSearch"
+      ],
+      "recordedAs": [
+        "accessibility"
+      ],
+      "preferCall": true
+    },
+    {
+      "id": "accessibility_system_query",
+      "calls": [
+        "IAccessibilityServiceConnection.getSystemActions"
+      ],
+      "recordedAs": [
+        "accessibility"
+      ],
+      "preferCall": true
+    },
+    {
+      "id": "accessibility_node_action",
+      "calls": [
+        "IAccessibilityServiceConnection.performAccessibilityAction"
+      ],
+      "recordedAs": [
+        "accessibility"
+      ],
+      "preferCall": true
+    },
+    {
+      "id": "accessibility_gesture",
+      "calls": [
+        "IAccessibilityServiceConnection.sendGesture",
+        "IAccessibilityServiceConnection.dispatchGesture"
+      ],
+      "recordedAs": [
+        "accessibility"
+      ],
+      "preferCall": true
+    },
+    {
+      "id": "accessibility_system_action",
+      "calls": [
+        "IAccessibilityServiceConnection.performGlobalAction"
+      ],
+      "recordedAs": [
+        "accessibility"
+      ],
+      "preferCall": true
+    },
+    {
+      "id": "accessibility_settings",
+      "calls": [
+        "IAccessibilityServiceConnection.setMagnificationConfig",
+        "IAccessibilityServiceConnection.resetMagnification",
+        "IAccessibilityServiceConnection.setSoftKeyboardShowMode"
+      ],
+      "recordedAs": [
+        "accessibility"
+      ],
+      "preferCall": true
+    },
+    {
+      "id": "accessibility_screenshot",
+      "calls": [
+        "IAccessibilityServiceConnection.takeScreenshot",
+        "IAccessibilityServiceConnection.takeScreenshotOfWindow"
+      ],
+      "recordedAs": [
+        "accessibility"
+      ],
+      "preferCall": true
     },
     {
       "id": "vpn",

@@ -41,7 +41,8 @@ internal class AirMdnsDiscovery(
     private val loopbackOnly: Boolean = false,
     private val resolver: AirNsdResolver = AirNsdResolver(),
     private val onLocalServiceLost: (() -> Unit)? = null,
-    private val onLocalPortFound: (() -> Unit)? = null
+    private val onLocalPortFound: (() -> Unit)? = null,
+    private val keepDiscovering: Boolean = false
 ) {
     private val resolveQueue = ArrayDeque<NsdServiceInfo>()
     private val visibleServices = mutableSetOf<String>()
@@ -172,7 +173,7 @@ internal class AirMdnsDiscovery(
     private fun notifyResolved(current: Discovery, endpoints: List<InetSocketAddress>) {
         synchronized(this) {
             if (discovery !== current) return
-            if (onLocalServiceLost == null) stop()
+            if (onLocalServiceLost == null && !keepDiscovering) stop()
         }
         val addresses = endpoints.joinToString(",") { it.address.localAdbAddressKind() }
         onDiagnostic("resolved service=$serviceType addresses=$addresses port=${endpoints.first().port}")

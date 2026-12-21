@@ -22,6 +22,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.ybblab.jiumi.MonitorController
 import com.ybblab.jiumi.R
@@ -75,7 +77,9 @@ internal fun AppBackgroundScreen(controller: MonitorController, labels: AppLabel
             pending = false
         }
     }
-    LaunchedEffect(key, monitor.running) {
+    var resumeRead by remember(key) { mutableStateOf(0L) }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { resumeRead++ }
+    LaunchedEffect(key, monitor.running, resumeRead) {
         if (pending && operation != null) return@LaunchedEffect
         pending = true
         val result = controller.background(key)

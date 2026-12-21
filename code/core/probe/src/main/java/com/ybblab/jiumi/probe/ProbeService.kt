@@ -281,16 +281,9 @@ internal class ProbeService(
         stopPartial?.let { return it }
         stopping = true
         accessWatcher.finishRecording()
-        val traceIncomplete = runCatching { tracer.finishRecording() }.onFailure {
-            ProbeMain.log("perfetto finish failed: ${it.javaClass.simpleName}: ${it.message}")
-        }.getOrDefault(true)
-        val connectionsIncomplete = runCatching { connectionWatcher.finishRecording() }.onFailure {
-            ProbeMain.log("connections finish failed: ${it.javaClass.simpleName}: ${it.message}")
-        }.getOrDefault(true)
-        runCatching { finishEventLog() }.onFailure {
-            ProbeMain.log("event log finish failed: ${it.javaClass.simpleName}: ${it.message}")
+        val partial = finishTraceSources(tracer::finishRecording, connectionWatcher::finishRecording, finishEventLog) { source, error ->
+            ProbeMain.log("$source finish failed: ${error.javaClass.simpleName}: ${error.message}")
         }
-        val partial = traceIncomplete || connectionsIncomplete
         val reason = if (partial) ProbeProtocol.STOP_PARTIAL_TRACE else "requested"
         spool.append(JSONObject().put("kind", "monitor").put("state", "stop").put("reason", reason)
             .put("t", System.currentTimeMillis()))
@@ -664,4 +657,17 @@ internal class ProbeService(
         const val STOPPED_EXIT_MS = 60_000L
         val PACKAGE_NAME = Regex("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)+")
     }
+}
+
+/** Try every producer during a normal stop, even if an earlier producer could not drain. */
+internal fun finishTraceSources(
+    finishTrace: () -> Boolean,
+    finishConnections: () -> Boolean,
+    finishEventLog: () -> Unit,
+    onFailure: (String, Throwable) -> Unit,
+): Boolean {
+    val traceIncomplete = runCatching(finishTrace).onFailure { onFailure("perfetto", it) }.getOrDefault(true)
+    val connectionsIncomplete = runCatching(finishConnections).onFailure { onFailure("connections", it) }.getOrDefault(true)
+    val eventLogIncomplete = runCatching(finishEventLog).onFailure { onFailure("event log", it) }.isFailure
+    return traceIncomplete || connectionsIncomplete || eventLogIncomplete
 }

@@ -230,7 +230,7 @@ internal fun AppDetailScreen(
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     var restrictions by remember(accessKey, showAccess, state.running) { mutableStateOf<RestrictionSnapshot?>(null) }
     var sheet by rememberSaveable(accessKey) { mutableStateOf<RestrictionMode?>(null) }
-    LaunchedEffect(accessKey, showAccess, state.running, manageRevision, lifecycle) {
+    LaunchedEffect(accessKey, showAccess, state.running, appsVersion, manageRevision, lifecycle) {
         if (!showAccess || !state.running) return@LaunchedEffect
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             val before = restrictions

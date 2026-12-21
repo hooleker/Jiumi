@@ -1859,6 +1859,8 @@ class MonitorController(
         resumeInterrupted("app returned")
     }
 
+    private enum class StopOutcome { COMPLETE, PARTIAL, DISCONNECTED }
+
     /** Ends the session; the monitor stops if it runs (after an interruption it may not). */
     fun stopMonitor() {
         if (local.getAndUpdate { if (it.busy == null) it.copy(busy = Busy.STOPPING, problem = null) else it }.busy != null) return
@@ -1867,7 +1869,7 @@ class MonitorController(
             // stop for good. Past the limit the stop counts as unconfirmed, and the session can be ended.
             val work = scope.async(Dispatchers.IO) { runCatching {
                 manageLock.withLock {
-                    val service = probe.service.value ?: return@withLock false
+                    val service = probe.service.value ?: return@withLock StopOutcome.DISCONNECTED
                     val partial = syncLock.withLock {
                         val traceIncomplete = service.finishRecording()
                         sync.pullEvents(service)
@@ -1875,7 +1877,7 @@ class MonitorController(
                     }
                     service.shutdown()
                     check(withTimeoutOrNull(5_000) { probe.service.first { it == null }; true } == true)
-                    partial
+                    if (partial) StopOutcome.PARTIAL else StopOutcome.COMPLETE
                 }
             } }
             val stopped = withTimeoutOrNull(STOP_TIMEOUT_MS) { work.await() }
@@ -1890,7 +1892,11 @@ class MonitorController(
                 local.update { it.copy(busy = null, problem = Problem.STOP) }
                 return@launch
             }
-            finishSession(Problem.STOP_PARTIAL.takeIf { stopped.getOrThrow() })
+            finishSession(when (stopped.getOrThrow()) {
+                StopOutcome.COMPLETE -> null
+                StopOutcome.PARTIAL -> Problem.STOP_PARTIAL
+                StopOutcome.DISCONNECTED -> Problem.ENDED_UNCONFIRMED
+            })
             // Closing a legacy listener can restart adbd, so wait until the session is finished.
             if (probe.service.value == null) runCatching { pairing.closePendingLocalListener() }
         }

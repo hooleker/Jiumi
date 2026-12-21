@@ -7,6 +7,7 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.database.ContentObserver
 import android.os.Build
+import android.os.SystemClock
 import android.provider.Settings
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -70,6 +71,7 @@ class AirModePairingManager(
         const val CONNECT_GRACE_WHEN_REPORTED_OFF_MS = 3_000L
         const val CONNECT_GRACE_BEFORE_RESTORE_MS = 5_000L
         const val CONNECT_GRACE_AFTER_ENABLE_MS = 12_000L
+        const val CONNECT_FRESH_ENDPOINT_MS = 3_000L
         const val KEY_PAIRED = "adb_paired"
         const val KEY_PAIRING_REQUIRED = "adb_pairing_required"
         const val KEY_LAST_CONNECT_PORT = "adb_last_connect_port"
@@ -967,13 +969,14 @@ class AirModePairingManager(
         for (port in ports) {
             if (tryEndpoint(LOCAL_ADB_HOST, port, "known_port_loopback", currentEndpoint = port == settingsPort)) return
         }
-        val advertised = Channel<List<InetSocketAddress>>(Channel.CONFLATED)
+        val advertised = Channel<List<InetSocketAddress>>(Channel.BUFFERED)
         synchronized(this) {
             if (!isCurrentConnectAttempt(generation)) return
             connectDiscovery = AirMdnsDiscovery(
                 context = context, appScope = appScope, serviceType = TLS_CONNECT_SERVICE,
                 onResolved = { advertised.trySend(it) },
                 onLocalPortFound = { progress.endpointFound = true },
+                keepDiscovering = true,
                 onDiagnostic = { detail -> log.pairingEvent("stage=connection_discovery $detail") },
                 resolver = nsdResolver
             ).also { it.start() }
@@ -1007,12 +1010,27 @@ class AirModePairingManager(
             turnedOn = true
             endpoints = withTimeoutOrNull(CONNECT_GRACE_AFTER_ENABLE_MS) { advertised.receive() }.orEmpty()
         }
-        // An advertised listener can become ready after a cached-port attempt.
-        for (endpoint in endpoints) {
-            // Use the numeric address already validated by discovery.
-            val host = endpoint.address.hostAddress ?: continue
-            val source = "mdns_${endpoint.address.localAdbAddressKind()}"
-            if (tryEndpoint(host, endpoint.port, source, currentEndpoint = true)) return
+        // A cached-port attempt and a fresh advertisement may see the same listener at different
+        // times, so give the first advertised endpoint its own attempt. Only retry new addresses
+        // within this short window and the existing overall connection deadline.
+        if (endpoints.isNotEmpty()) {
+            var followUpUntil = 0L
+            val connected = tryDiscoveredEndpoints(
+                firstBatch = endpoints,
+                nextBatch = {
+                    progress.stage = "connection_discovery"
+                    val now = SystemClock.elapsedRealtime()
+                    if (followUpUntil == 0L) followUpUntil = now + CONNECT_FRESH_ENDPOINT_MS
+                    withTimeoutOrNull((followUpUntil - now).coerceAtLeast(0L)) { advertised.receive() }
+                },
+                mayContinue = { isCurrentConnectAttempt(generation) && rejectionSource == null },
+                attempt = { endpoint ->
+                    val host = endpoint.address.hostAddress
+                    host != null && tryEndpoint(host, endpoint.port, "mdns_${endpoint.address.localAdbAddressKind()}",
+                        currentEndpoint = true, early = false)
+                }
+            )
+            if (connected) return
         }
         val rejected = rejectionSource
         if (rejected != null) {

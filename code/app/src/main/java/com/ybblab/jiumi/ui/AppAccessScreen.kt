@@ -44,6 +44,8 @@ import com.ybblab.jiumi.MonitorController
 import com.ybblab.jiumi.R
 import com.ybblab.jiumi.data.AppKey
 import com.ybblab.jiumi.data.Capabilities
+import com.ybblab.jiumi.data.ClipboardStatus
+import com.ybblab.jiumi.data.CLIPBOARD_READ_OP
 import com.ybblab.jiumi.ui.icons.JiumiIcons
 import com.ybblab.jiumi.ui.theme.Ink
 import com.ybblab.jiumi.ui.theme.StatusWarning
@@ -563,6 +565,10 @@ private fun OpsGroup(editor: PermissionEditor, rules: List<OpRule>, retry: () ->
             val op = rule.op
             val row = editor.ops.getValue(op)
             val allowed = editor.opPending[op] ?: row.optBoolean("allowed")
+            val clipboard = if (op == CLIPBOARD_READ_OP) {
+                (row.opt("allowed") as? Boolean)?.let { ClipboardStatus.readback(row.optString("mode"), it) }
+                    ?: ClipboardStatus.UNCONFIRMED
+            } else null
             val restriction = when (row.optString("lock")) {
                 "uid" -> R.string.appop_lock_uid
                 "external" -> R.string.appop_lock_external
@@ -578,6 +584,7 @@ private fun OpsGroup(editor: PermissionEditor, rules: List<OpRule>, retry: () ->
                     restriction != null -> restriction
                     failed -> if (allowed) R.string.access_deny_failed else R.string.access_allow_failed
                     op in editor.opPending -> R.string.access_applying
+                    clipboard != null -> clipboardStatusLabel(clipboard)
                     !allowed -> R.string.appop_mode_denied
                     row.optString("mode") == "allow" -> R.string.appop_mode_allow
                     row.optString("mode") == "foreground" -> R.string.appop_mode_foreground
@@ -585,9 +592,13 @@ private fun OpsGroup(editor: PermissionEditor, rules: List<OpRule>, retry: () ->
                 }),
                 subtitleColor = if (restriction != null || failed) StatusWarning else MaterialTheme.colorScheme.onSurfaceVariant,
                 leading = { IconTile(groupIcon(rule.icon)) },
-                onClick = if (active) ({ onChange(op, !allowed) }) else null
+                onClick = if (active && clipboard == null) ({ onChange(op, !allowed) }) else null
             ) {
-                if (editable) JiumiSwitch(allowed, enabled = issue.isEmpty()) { if (active) onChange(op, it) }
+                if (clipboard != null) {
+                    if (editable) androidx.compose.material3.TextButton(enabled = active, onClick = { onChange(op, !allowed) }) {
+                        Text(stringResource(if (allowed) R.string.action_turn_off else R.string.action_restore))
+                    }
+                } else if (editable) JiumiSwitch(allowed, enabled = issue.isEmpty()) { if (active) onChange(op, it) }
                 else TrailingValue(stringResource(if (allowed) R.string.access_fixed_allowed else R.string.access_fixed_denied))
             }
         }
@@ -596,4 +607,12 @@ private fun OpsGroup(editor: PermissionEditor, rules: List<OpRule>, retry: () ->
         GroupFooter(stringResource(R.string.access_permission_denied_hint), warning = true)
     }
     GroupFooter(stringResource(R.string.access_ops_note))
+}
+
+internal fun clipboardStatusLabel(status: ClipboardStatus): Int = when (status) {
+    ClipboardStatus.UNCONFIRMED -> R.string.appop_clipboard_unconfirmed
+    ClipboardStatus.SYSTEM_DEFAULT -> R.string.appop_clipboard_default
+    ClipboardStatus.CONDITIONAL -> R.string.appop_clipboard_conditional
+    ClipboardStatus.APP_OP_ALLOWED -> R.string.appop_clipboard_allowed
+    ClipboardStatus.RESTRICTED -> R.string.appop_mode_denied
 }

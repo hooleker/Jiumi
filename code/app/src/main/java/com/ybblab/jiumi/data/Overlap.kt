@@ -31,7 +31,11 @@ object Overlap {
     class Result(
         val calls: List<Pair<JiumiStore.Call, String>>,
         val absorbed: Map<JiumiStore.Access, List<JiumiStore.Call>>
-    )
+    ) {
+        /** Count only the observations not already matched to a more specific request. */
+        fun unmatchedObservations(row: JiumiStore.Access, specific: (JiumiStore.Call) -> Boolean): Int =
+            row.count - absorbed[row].orEmpty().filter(specific).sumOf { it.count }
+    }
 
     fun absorb(
         accesses: List<Pair<JiumiStore.Access, String>>,

@@ -49,6 +49,10 @@ object SystemShare {
                routine: Set<AppKey> = emptySet(), category: String? = null): List<Extra> {
         if (slots.isEmpty()) return emptyList()
         val wanted = slots.mapTo(HashSet()) { it.key to it.category }
+        val requestAliases = HashMap<Pair<AppKey, String>, MutableSet<String>>()
+        for (slot in slots) for (request in slot.separateRequests) {
+            if (request != slot.category) requestAliases.getOrPut(slot.key to request) { HashSet() }.add(slot.category)
+        }
         val sizes = HashMap<Pair<AppKey, String>, Int>()
         fun each(visit: (AppKey, String, Long, Long, Boolean, Boolean) -> Unit) {
             for (e in entries) {
@@ -56,8 +60,15 @@ object SystemShare {
                 for (m in members) when (m) {
                     is TimelineItem.AccessItem -> if (!m.access.denied) visit(e.key, m.category, m.access.t,
                         m.access.count.toLong(), Behavior.unattended(m.access.state, m.access.screen), false)
-                    is TimelineItem.CallItem -> visit(e.key, m.category, m.call.t, m.call.count.toLong(),
-                        Behavior.unattended(m.call.state, m.call.screen), true)
+                    is TimelineItem.CallItem -> {
+                        val behind = Behavior.unattended(m.call.state, m.call.screen)
+                        visit(e.key, m.category, m.call.t, m.call.count.toLong(), behind, true)
+                        // The trace already names the request. Do not add a generic system slot
+                        // for the same window when we cannot separate the overlapping count.
+                        for (alias in requestAliases[e.key to m.category].orEmpty()) {
+                            visit(e.key, alias, m.call.t, m.call.count.toLong(), behind, true)
+                        }
+                    }
                     else -> Unit
                 }
             }

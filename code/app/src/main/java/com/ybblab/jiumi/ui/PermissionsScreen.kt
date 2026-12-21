@@ -47,6 +47,8 @@ import com.ybblab.jiumi.data.AppKey
 import com.ybblab.jiumi.data.Capabilities
 import com.ybblab.jiumi.data.CapabilityDef
 import com.ybblab.jiumi.data.CapabilityHolder
+import com.ybblab.jiumi.data.ClipboardStatus
+import com.ybblab.jiumi.data.CLIPBOARD_READ_OP
 import com.ybblab.jiumi.data.CapabilityKind
 import com.ybblab.jiumi.data.CapabilitySection
 import com.ybblab.jiumi.ui.icons.JiumiIcons
@@ -111,7 +113,8 @@ internal fun PermissionsScreen(
             CapabilitySection.entries.forEach { section ->
                 item(key = "section-${section.name}") {
                     GroupTitle(stringResource(sectionTitle(section)))
-                    CapabilityCard(Capabilities.all.filter { it.section == section }, counts, onOpenCapability)
+                    CapabilityCard(Capabilities.all.filter { it.section == section },
+                        counts?.filterKeys { it != "op:$CLIPBOARD_READ_OP" }, onOpenCapability)
                     sectionFooter(section, status.first)?.let { GroupFooter(stringResource(it)) }
                 }
             }
@@ -261,7 +264,7 @@ internal fun CapabilityScreen(controller: MonitorController, labels: AppLabels, 
     SubScreen(capabilityLabel(def), onBack) { padding ->
         LazyColumn(Modifier.fillMaxSize().padding(padding), contentPadding = PaddingValues(16.dp)) {
             item(key = "about") {
-                CapabilityAbout(def, requested.map { permissionLabels[it] ?: it }, holders?.let { all ->
+                CapabilityAbout(def, requested.map { permissionLabels[it] ?: it }, holders?.takeUnless { def.op == CLIPBOARD_READ_OP }?.let { all ->
                     val on = all.count { it.holding }
                     on to all.size - on
                 })
@@ -331,6 +334,8 @@ private enum class HolderPlace(val title: Int, val footer: Int?) {
 }
 
 private fun holderPlace(def: CapabilityDef, h: CapabilityHolder) = when {
+    h.clipboardStatus != null && (h.clipboardStatus != ClipboardStatus.RESTRICTED || h.owned) -> HolderPlace.MANAGED
+    h.clipboardStatus == ClipboardStatus.RESTRICTED -> HolderPlace.FIXED
     def.editable && !h.fixed && (h.holding || h.owned) -> HolderPlace.MANAGED
     h.holding -> HolderPlace.FIXED
     else -> HolderPlace.UNGRANTED
@@ -374,6 +379,7 @@ private fun CapabilityRow(h: CapabilityHolder, labels: AppLabels, permissionLabe
     val state = when {
         failed -> stringResource(R.string.capability_change_failed)
         !h.holding && h.owned -> stringResource(R.string.capability_turned_off_here)
+        h.clipboardStatus != null -> stringResource(clipboardStatusLabel(h.clipboardStatus))
         showNames && h.granted.isNotEmpty() -> h.granted.joinToString("、") { permissionLabels[it] ?: it.substringAfterLast('.') }
         else -> null
     }
@@ -383,6 +389,9 @@ private fun CapabilityRow(h: CapabilityHolder, labels: AppLabels, permissionLabe
         leading = { AppIcon(labels, pkg, 36) },
         onClick = { if (h.key.uid >= 0) onOpenApp(h.key) }) {
         when {
+            switch && h.clipboardStatus != null -> androidx.compose.material3.TextButton(
+                enabled = canChange && asked == null, onClick = { onChange(h.owned) }
+            ) { Text(stringResource(if (h.owned) R.string.action_restore else R.string.action_turn_off)) }
             switch -> JiumiSwitch(asked ?: h.switchOn, enabled = canChange) { if (asked == null) onChange(it) }
             else -> Chevron()
         }

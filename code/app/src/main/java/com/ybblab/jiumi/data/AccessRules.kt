@@ -26,7 +26,11 @@ class AccessRules(
     /** Timestamp tolerance for matching AppOps observations of one use. */
     val noteMatchMs: Long = 0
 ) {
-    data class Category(val id: String, val ops: List<String>, val calls: List<String>, val recordedAs: List<String>)
+    data class Category(val id: String, val ops: List<String>, val calls: List<String>, val recordedAs: List<String>,
+                        val preferCall: Boolean = false)
+
+    /** Specific request categories retain the method and remove only matched generic observations. */
+    val preferredCalls: Set<String> = categories.filter { it.preferCall }.mapTo(HashSet()) { it.id }
     /** [icon] names the group's symbol in the app. */
     data class Group(val id: String, val categories: List<String>, val icon: String = "")
 
@@ -76,6 +80,11 @@ class AccessRules(
      */
     fun recordedAs(category: String): Set<String> = recordedAsByCategory[category].orEmpty()
 
+    /** Specific requests that can overlap a coarse system count in this category. */
+    fun separateRequestsFor(category: String): Set<String> =
+        preferredCalls.filterTo(LinkedHashSet()) { category in recordedAs(it) }
+
+
     fun monitorConfig(callTracing: Boolean, spoolLimitMb: Int, exclusions: JSONArray): String = JSONObject()
         .put("ops", JSONArray(ops.filterNot { it == projectionOp }))
         .put("projectionOp", projectionOp)
@@ -103,7 +112,8 @@ class AccessRules(
             return AccessRules(
                 (0 until list.length()).map { i ->
                     val item = list.getJSONObject(i)
-                    Category(item.getString("id"), item.strings("ops"), item.strings("calls"), item.strings("recordedAs"))
+                    Category(item.getString("id"), item.strings("ops"), item.strings("calls"), item.strings("recordedAs"),
+                        item.optBoolean("preferCall"))
                 },
                 (0 until groups.length()).map { i ->
                     val item = groups.getJSONObject(i)

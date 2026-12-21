@@ -79,7 +79,8 @@ data class Peak(val category: String, val count: Int, val from: Long, val to: Lo
  * system's long-term count ([count], refusals left out), [background] of it
  * while not in front. The system keeps these for weeks, also before monitoring began, but only per slot.
  */
-data class SystemSlot(val from: Long, val to: Long, val key: AppKey, val category: String, val count: Long, val background: Long)
+data class SystemSlot(val from: Long, val to: Long, val key: AppKey, val category: String, val count: Long,
+                      val background: Long, val separateRequests: Set<String> = emptySet())
 
 /** One record or behavior segment of [key], as the cross-app timeline lists it. */
 data class LogEntry(val key: AppKey, val item: TimelineItem)
@@ -376,11 +377,13 @@ class ReportBuilder(
             groupedByWindow[from] = next
             if (groupedByWindow.size > 2) groupedByWindow.remove(groupedByWindow.keys.first())
         }
+        val separateRequests = hashMapOf<String, Set<String>>()
         val systemSlots = opCounts.flatMap { (key, rows) ->
             rows.mapNotNull { r ->
                 val category = rules.categoryOf(r.op) ?: return@mapNotNull null
                 if (!countsAsSystemUse(r.op)) return@mapNotNull null
-                SystemSlot(r.from, r.to, key, category, r.fg + r.bg, r.bg).takeIf { it.count > 0 }
+                SystemSlot(r.from, r.to, key, category, r.fg + r.bg, r.bg,
+                    separateRequests.getOrPut(category) { rules.separateRequestsFor(category) }).takeIf { it.count > 0 }
             }
         }
         return Report(from, groups, apps, attention(apps), timeline, categoryGroups(), rules.groups.associate { it.id to it.icon },
@@ -557,15 +560,21 @@ class ReportBuilder(
         val accesses = recordedAccesses.mapNotNull { (row, category) ->
             val calls = overlap.absorbed[row].orEmpty()
             // A permission check counts only for the number of requests it can confirm.
-            val count = if (row.op in rules.callConfirmedOps) calls.sumOf { it.count } else row.count
+            fun specific(call: JiumiStore.Call) = rules.categoryOfCall(call.iface, call.method) in rules.preferredCalls
+            val count = if (row.op in rules.callConfirmedOps) calls.sumOf { it.count }
+                else overlap.unmatchedObservations(row, ::specific)
             if (count == 0) return@mapNotNull null
             val access = if (count == row.count) row else row.copy(count = count)
-            if (calls.isNotEmpty()) absorbed[access] = calls
+            val generic = calls.filterNot(::specific)
+            if (generic.isNotEmpty()) absorbed[access] = generic
             access to category
         }
         // Binder sees requests, including ones that returned no data. For kinds Android records,
         // only the matched accesses count, irrespective of how many requests shared a time bucket.
-        return Classified(overlap.calls.filter { rules.recordedAs(it.second).isEmpty() }, accesses, absorbed)
+        val standalone = overlap.calls.filter { rules.recordedAs(it.second).isEmpty() && it.second !in rules.preferredCalls }
+        // The traced request is the most specific evidence. Count it as a request irrespective of
+        // whether a generic AppOps observation could be matched, never as a successful read.
+        return Classified(standalone + traced.filter { it.second in rules.preferredCalls }, accesses, absorbed)
     }
 
     private fun callKey(call: JiumiStore.Call, ownerOf: (Int, String?) -> String?) = AppKey(call.uid, ownerOf(call.uid, call.process))

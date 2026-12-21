@@ -52,7 +52,8 @@ data class CapabilityHolder(
     /** The ones turned off from here and still off. */
     val ownedNames: List<String> = emptyList(),
     /** The granted ones a switch may turn off: those the system does not hold on to. */
-    val changeable: List<String> = granted
+    val changeable: List<String> = granted,
+    val clipboardStatus: ClipboardStatus? = null
 ) {
     /** A fixed grant may remain after the last editable grant has been taken back. */
     val switchOn get() = holding && (granted.isEmpty() || changeable.isNotEmpty())
@@ -186,6 +187,23 @@ data class AccessSnapshot(
     }
 }
 
+internal const val CLIPBOARD_READ_OP = "READ_CLIPBOARD"
+
+/** These are AppOps states, not proof that clipboard data can actually be read. */
+enum class ClipboardStatus {
+    UNCONFIRMED, SYSTEM_DEFAULT, CONDITIONAL, APP_OP_ALLOWED, RESTRICTED;
+
+    companion object {
+        fun readback(mode: String, allowed: Boolean): ClipboardStatus = when {
+            !allowed -> RESTRICTED
+            mode == "default" -> SYSTEM_DEFAULT
+            mode == "foreground" -> CONDITIONAL
+            mode == "allow" -> APP_OP_ALLOWED
+            else -> UNCONFIRMED
+        }
+    }
+}
+
 object Capabilities {
     val permissionGroups = listOf("location", "camera", "microphone", "contacts", "media", "phone", "messages", "calendar",
         "nearby", "notifications", "health")
@@ -196,7 +214,7 @@ object Capabilities {
     val all: List<CapabilityDef> =
         permissionGroups.map { CapabilityDef("group:$it", CapabilityKind.PERMISSIONS, it, CapabilitySection.COMMON, group = it) } +
         listOf(
-            op("READ_CLIPBOARD", "clipboard", CapabilitySection.COMMON, defaultAllow = true),
+            op(CLIPBOARD_READ_OP, "clipboard", CapabilitySection.COMMON, defaultAllow = true),
             CapabilityDef("network", CapabilityKind.NETWORK, "network", CapabilitySection.BACKGROUND),
             op("RUN_ANY_IN_BACKGROUND", "background", CapabilitySection.BACKGROUND, defaultAllow = true),
             CapabilityDef("battery", CapabilityKind.BATTERY, "battery", CapabilitySection.BACKGROUND),
@@ -372,11 +390,18 @@ object Capabilities {
                 val owned = snapshot.changes.apps.filter { op in it.ops }.mapNotNull { it.key.pkg }.toSet()
                 packages.mapNotNull { (pkg, info) ->
                     val always = op == "SCHEDULE_EXACT_ALARM" && granted(info) { it == USE_EXACT_ALARM }.isNotEmpty()
-                    val holding = if (def.defaultAllow) pkg !in off
+                    val clip = if (op != CLIPBOARD_READ_OP) null else when (pkg) {
+                        in off -> ClipboardStatus.RESTRICTED
+                        in allowed -> ClipboardStatus.APP_OP_ALLOWED
+                        else -> ClipboardStatus.UNCONFIRMED
+                    }
+                    val holding = if (clip != null) clip == ClipboardStatus.APP_OP_ALLOWED
+                        else if (def.defaultAllow) pkg !in off
                         else pkg in allowed || always || pkg !in off && holdsByDefault(info, op)
                     val listed = if (def.defaultAllow) pkg in snapshot.launchable || pkg in owned || pkg in off else holding || pkg in owned
                     if (!listed) null
-                    else CapabilityHolder(key(pkg), holding, pkg in owned && !holding, preinstalled(info), fixed = always)
+                    else CapabilityHolder(key(pkg), holding, pkg in owned && !holding, preinstalled(info),
+                        fixed = always, clipboardStatus = clip)
                 }
             }
             CapabilityKind.NETWORK -> {
